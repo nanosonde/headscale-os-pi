@@ -1,0 +1,266 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['release-*', 'v*']   # release-<commit hash>, or vX.Y.Z for a version number
+  pull_request:
+  # weekly build against the newest OpenWrt and headscale 0.29.x: catches upstream breakage early
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Target to build
+        type: choice
+        options: [all, bcm2710, bcm2711, bcm2712]
+        default: all
+      openwrt_version:
+        description: OpenWrt release ("latest" = newest stable)
+        type: string
+        default: latest
+      headscale_version:
+        description: headscale release ("latest" = newest 0.29.x; other series are refused)
+        type: string
+        default: latest
+      smoketest:
+        description: Boot the bcm2710 image in QEMU and run the smoketest
+        type: boolean
+        default: true
+      smoketest_upgrade:
+        description: Also run the smoketest's upgrade and rollback scenarios (off otherwise, also in other builds)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  versions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      openwrt: ${{ steps.resolve.outputs.openwrt }}
+      headscale: ${{ steps.resolve.outputs.headscale }}
+      version: ${{ steps.resolve.outputs.version }}
+      release: ${{ steps.resolve.outputs.release }}
+      targets: ${{ steps.resolve.outputs.targets }}
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # resolved once, so every target is built from the same versions
+      - name: Resolve versions
+        id: resolve
+        env:
+          IN_OPENWRT: ${{ inputs.openwrt_version || 'latest' }}
+          IN_HEADSCALE: ${{ inputs.headscale_version || 'latest' }}
+          IN_TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          . <(scripts/resolve-versions.sh "$IN_OPENWRT" "$IN_HEADSCALE")
+          echo "openwrt=$OPENWRT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "headscale=$HEADSCALE_VERSION" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [[ "$GITHUB_REF_NAME" = release-* ]]; then
+              ver="${GITHUB_SHA::7}"
+              [ "$GITHUB_REF_NAME" = "release-$ver" ] \
+                || { echo "::error::the tag for this commit is release-$ver"; exit 1; }
+            else
+              [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+                || { echo "::error::release tags look like release-<commit hash> or v1.2.3"; exit 1; }
+              ver="${GITHUB_REF_NAME#v}"
+              grep -q "^## \[$ver\] - " CHANGELOG.md \
+                || { echo "::error::CHANGELOG.md has no section '## [$ver] - YYYY-MM-DD'"; exit 1; }
+            fi
+            echo "version=$ver" >> "$GITHUB_OUTPUT"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            IN_TARGET=all
+          else
+            echo "version=dev-owrt${OPENWRT_VERSION}-hs${HEADSCALE_VERSION}-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$IN_TARGET" = all ]; then
+            echo 'targets=["bcm2710","bcm2711","bcm2712"]' >> "$GITHUB_OUTPUT"
+          else
+            echo "targets=[\"$IN_TARGET\"]" >> "$GITHUB_OUTPUT"
+          fi
+          echo "OpenWrt $OPENWRT_VERSION, headscale $HEADSCALE_VERSION, target $IN_TARGET" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.versions.outputs.targets) }}
+    env:
+      TARGET: ${{ matrix.target }}
+      OPENWRT_VERSION: ${{ needs.versions.outputs.openwrt }}
+      HEADSCALE_VERSION: ${{ needs.versions.outputs.headscale }}
+      HEADSCALE_OS_VERSION: ${{ needs.versions.outputs.version }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Image Builder
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/cache
+          key: imagebuilder-${{ matrix.target }}-${{ needs.versions.outputs.openwrt }}
+
+      # Releases must be signed with the project key, or devices could not
+      # verify the next upgrade. Other builds fall back to a throwaway key.
+      - name: Upgrade signing key
+        env:
+          KEY: ${{ secrets.UPGRADE_SIGNING_KEY }}
+          RELEASE: ${{ needs.versions.outputs.release }}
+        run: |
+          mkdir -p build
+          if [ -n "$KEY" ]; then
+            ( umask 077; printf '%s\n' "$KEY" > build/upgrade-signing.sec )
+          elif [ "$RELEASE" = true ]; then
+            echo "::error::the UPGRADE_SIGNING_KEY secret is required for releases"; exit 1
+          else
+            echo "::warning::UPGRADE_SIGNING_KEY not set: signing with a throwaway key"
+          fi
+
+      - name: Build
+        run: scripts/docker-build.sh "$TARGET"
+
+      # static checks of the image and bundle; the only test the Pi 4/5 images get in CI
+      - name: Check image
+        env:
+          REQUIRE_RELEASE_KEY: ${{ needs.versions.outputs.release == 'true' && '1' || '0' }}
+        run: scripts/docker-build.sh --run scripts/check-image.sh "$TARGET"
+
+      # the image's own ddns-scripts against a simulated provider; the same files on every target
+      - name: Dynamic DNS test
+        if: matrix.target == 'bcm2710'
+        run: scripts/docker-build.sh --run scripts/ddns-test.sh "$TARGET"
+
+      # client and server settings, with the image's own settings code, uci and wg
+      - name: WireGuard test
+        if: matrix.target == 'bcm2710'
+        run: scripts/docker-build.sh --run scripts/wireguard-test.sh "$TARGET"
+
+      # the log kept in /data/log, with the image's own shell and tools
+      - name: Log test
+        if: matrix.target == 'bcm2710'
+        run: scripts/docker-build.sh --run scripts/log-test.sh "$TARGET"
+
+      # full backup, and the restore onto a fresh card, with the image's own commands
+      - name: Backup test
+        if: matrix.target == 'bcm2710'
+        run: scripts/docker-build.sh --run scripts/backup-test.sh "$TARGET"
+
+      - name: Smoketest (QEMU)
+        if: matrix.target == 'bcm2710' && (inputs.smoketest || github.event_name != 'workflow_dispatch')
+        env:
+          # the upgrade and rollback scenarios are stable: only on request (workflow_dispatch)
+          SMOKETEST_UPGRADE: ${{ inputs.smoketest_upgrade && '1' || '0' }}
+        run: scripts/docker-build.sh --run scripts/qemu-smoketest.sh "$TARGET"
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f build/upgrade-signing.sec
+
+      - name: Upload smoketest logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoketest-logs-${{ matrix.target }}
+          path: build/smoketest-${{ matrix.target }}/*.log
+          if-no-files-found: ignore
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: headscale-os-pi-${{ matrix.target }}-${{ needs.versions.outputs.version }}
+          path: out/${{ matrix.target }}/*
+          if-no-files-found: error
+
+  release:
+    needs: [versions, build]
+    if: needs.versions.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write   # create the release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # history and tags for the release notes
+
+      - name: Download images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: headscale-os-pi-*-${{ needs.versions.outputs.version }}
+          path: dl
+
+      - name: Collect files
+        run: |
+          mkdir release
+          for d in dl/*/; do
+            (cd "$d" && sha256sum -c --quiet SHA256SUMS)   # transfer check
+            cat "$d/SHA256SUMS" >> release/SHA256SUMS.unsorted
+            find "$d" -maxdepth 1 -type f ! -name SHA256SUMS -exec cp -t release/ {} +
+          done
+          sort -k2 release/SHA256SUMS.unsorted > release/SHA256SUMS
+          rm release/SHA256SUMS.unsorted
+          (cd release && sha256sum -c --quiet SHA256SUMS)
+          [ "$(ls release | grep -vc '^SHA256SUMS$')" = "$(wc -l < release/SHA256SUMS)" ]
+          ls -l release
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VER: ${{ needs.versions.outputs.version }}
+          OWRT: ${{ needs.versions.outputs.openwrt }}
+          HS: ${{ needs.versions.outputs.headscale }}
+        run: |
+          cat > notes.md <<NOTES
+          headscale-os-pi ${VER}: immutable headscale appliance for Raspberry Pi
+
+          | Component | Version |
+          |---|---|
+          | OpenWrt (official Image Builder, kernel and packages) | ${OWRT} |
+          | headscale (official static binary, checksum verified) | ${HS} |
+          | Source commit | ${GITHUB_SHA} |
+
+          **Which file?**
+
+          | Board | SD card image | Upgrade bundle |
+          |---|---|---|
+          | Zero 2 W, 3B, 3B+, 3A+ | \`headscale-os-pi-bcm2710.img.xz\` | \`headscale-os-pi-bcm2710.hsup\` |
+          | 4B, 400, CM4 | \`headscale-os-pi-bcm2711.img.xz\` | \`headscale-os-pi-bcm2711.hsup\` |
+          | 5, CM5 | \`headscale-os-pi-bcm2712.img.xz\` | \`headscale-os-pi-bcm2712.hsup\` |
+
+          Write the \`.img.xz\` with Raspberry Pi Imager ("Use custom", no OS customisation), balenaEtcher or \`xzcat | dd\`,
+          then edit \`headscale-os/\` on the FAT partition. To upgrade a running device, copy the \`.hsup\` into
+          \`headscale-os/upgrade/\` and reboot, or run \`headscale-os-upgrade <url>\`. \`SHA256SUMS\` lists all files.
+          See the README for details.
+
+          NOTES
+          scripts/release-notes.sh "$TAG" "$GITHUB_SHA" >> notes.md
+          pre=()
+          [[ "$TAG" == *-* ]] && pre=(--prerelease)
+          gh release create "$TAG" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "headscale-os-pi $VER" \
+            --notes-file notes.md "${pre[@]}"

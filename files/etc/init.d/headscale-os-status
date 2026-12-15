@@ -1,0 +1,14 @@
+#!/bin/sh /etc/rc.common
+# Background housekeeping: status.txt on the SD card, clock save, backups
+# (/usr/libexec/headscale-os/statusd).
+
+START=99
+STOP=05
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance statusd
+	procd_set_param command /usr/libexec/headscale-os/statusd
+	procd_set_param respawn 3600 10 0
+	procd_close_instance
+}

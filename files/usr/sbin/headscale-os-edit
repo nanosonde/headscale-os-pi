@@ -1,0 +1,65 @@
+#!/bin/sh
+# Edit a file of the settings folder on the SD card (FAT partition) and apply it.
+#
+#   headscale-os-edit config    headscale-os/config.yaml   (restarts headscale)
+#   headscale-os-edit conf      headscale-os/headscale-os.conf (reboot to apply)
+#   headscale-os-edit keys      headscale-os/authorized_keys   (applied at once)
+#   headscale-os-edit policy    headscale-os/policy.hujson     (file mode: reloads headscale)
+#
+# The same files can be edited on any PC with the SD card. EDITOR (default
+# nano) is used. The FAT partition is read-write only while the editor runs.
+. /lib/functions/headscale-os.sh
+
+die() { echo "headscale-os-edit: $*" >&2; exit 1; }
+
+case "$1" in
+	config) f=config.yaml ;;
+	conf) f=headscale-os.conf ;;
+	keys) f=authorized_keys ;;
+	policy) f=policy.hujson ;;
+	*) sed -n '2,/^\. /{s/^# \{0,1\}//;/^\. /d;p}' "$0"; exit 1 ;;
+esac
+[ "$(id -u)" = 0 ] || die "run as root"
+[ -f "$HSOS_STATE/storage-ok" ] || die "the SD card's settings partition is not mounted (see $HSOS_STATE/status)"
+
+tmp="/tmp/headscale-os-edit.$$"
+trap 'rm -f "$tmp"' EXIT
+if [ -f "$HSOS_USER/$f" ]; then
+	hsos_normalize "$HSOS_USER/$f" "$tmp"
+elif [ "$f" = policy.hujson ] && [ "$(headscale_os_policy_mode)" = database ]; then
+	die "the ACL policy is stored in headscale's database: headscale policy get > /tmp/p.hujson; nano /tmp/p.hujson; headscale policy set -f /tmp/p.hujson"
+else
+	: > "$tmp"
+fi
+cp "$tmp" "$tmp.orig"
+${EDITOR:-nano} "$tmp"
+if [ "$(md5sum < "$tmp")" = "$(md5sum < "$tmp.orig")" ]; then
+	rm -f "$tmp.orig"
+	echo "unchanged"
+	exit 0
+fi
+rm -f "$tmp.orig"
+hsos_fat_put "$tmp" "headscale-os/$f" || die "writing headscale-os/$f failed"
+echo "saved headscale-os/$f on the SD card"
+
+case "$f" in
+	config.yaml)
+		hsos_normalize "$HSOS_USER/$f" "$HEADSCALE_OS_HS_CONFIG.tmp" && chmod 0640 "$HEADSCALE_OS_HS_CONFIG.tmp" \
+			&& chown headscale:headscale "$HEADSCALE_OS_HS_CONFIG.tmp" && mv -f "$HEADSCALE_OS_HS_CONFIG.tmp" "$HEADSCALE_OS_HS_CONFIG"
+		/etc/init.d/headscale restart
+		sleep 2
+		echo "headscale: $(cat "$HSOS_STATE/headscale-status" 2>/dev/null)"
+		;;
+	headscale-os.conf)
+		echo "reboot to apply the settings"
+		;;
+	authorized_keys)
+		hsos_normalize "$HSOS_USER/$f" /etc/dropbear/authorized_keys && chmod 0600 /etc/dropbear/authorized_keys
+		echo "SSH keys applied"
+		;;
+	policy.hujson)
+		hsos_normalize "$HSOS_USER/$f" "$HEADSCALE_OS_POLICY_FILE" && chown headscale:headscale "$HEADSCALE_OS_POLICY_FILE"
+		/etc/init.d/headscale reload
+		echo "policy reloaded"
+		;;
+esac

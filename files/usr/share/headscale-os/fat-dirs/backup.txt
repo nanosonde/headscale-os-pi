@@ -1,0 +1,5 @@
+The Pi writes full backups here: the settings, headscale's database, keys and
+certificates (headscale-backup-<date>.tar.gz; BACKUP_* in headscale-os.conf).
+They contain SECRETS (private keys, passwords and tokens) and are not
+encrypted: copy them somewhere safe, not only on this card, and protect them
+like passwords. To restore one, see ../restore/README.txt.

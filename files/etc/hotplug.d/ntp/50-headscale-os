@@ -1,0 +1,17 @@
+#!/bin/sh
+# busybox ntpd (sysntpd): the clock is synchronised. Save it (the Pi has no
+# RTC) and let headscale start (see /etc/init.d/headscale-os-time).
+case "$ACTION" in
+	step|stratum|periodic) ;;
+	*) exit 0 ;;
+esac
+[ "${stratum:-16}" -lt 16 ] 2>/dev/null || [ "$ACTION" = step ] || exit 0
+. /lib/functions/headscale-os.sh
+grep -q " $HSOS_DATA " /proc/mounts && date +%s > "$HSOS_DATA/clock"
+case "$(cat "$HSOS_STATE/time-ok" 2>/dev/null)" in
+	synchronised*) exit 0 ;;
+esac
+echo "synchronised (NTP) at $(date '+%Y-%m-%d %H:%M:%S %Z')" > "$HSOS_STATE/time-ok"
+logger -t headscale-os-time "clock synchronised by NTP: $(date)"
+/etc/init.d/headscale enabled && /etc/init.d/headscale start
+exit 0

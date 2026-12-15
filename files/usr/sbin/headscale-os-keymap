@@ -1,0 +1,96 @@
+#!/usr/bin/ucode
+// Load a console keyboard layout into the kernel.
+//
+//   headscale-os-keymap <name>       e.g. de-latin1-nodeadkeys, fr-latin9, uk, us
+//   headscale-os-keymap <file.bmap>  binary keymap ("loadkeys -b map > file.bmap")
+//   headscale-os-keymap -l           list the built-in keymaps
+//
+// Keymaps are in the busybox loadkmap format: "bkeymap", 256 flag bytes
+// (one per modifier table), then NR_KEYS little-endian u16 entries for every
+// flagged table. Each entry is set with the KDSKBENT ioctl on a virtual
+// terminal. The keymap is global: it applies to every VT. Serial consoles
+// are not affected (their layout is the terminal client's).
+
+import * as fs from 'fs';
+
+const KEYMAP_DIR = '/usr/share/keymaps';
+const KDGKBTYPE = 0x4B33;
+const KDSKBENT = 0x4B47;
+const MAX_NR_KEYMAPS = 256;
+const HDR = 7 + MAX_NR_KEYMAPS;
+
+function die(msg) {
+	warn(`headscale-os-keymap: ${msg}\n`);
+	exit(1);
+}
+
+function list() {
+	for (let f in sort(fs.lsdir(KEYMAP_DIR) ?? []))
+		if (match(f, /\.bmap$/))
+			print(substr(f, 0, -5), '\n');
+}
+
+function open_vt() {
+	for (let dev in [ '/dev/tty0', '/dev/tty1', '/dev/console' ]) {
+		let fd = fs.open(dev, 'r');
+		if (!fd)
+			continue;
+		// only a VT answers KDGKBTYPE
+		if (fd.ioctl(fs.IOC_DIR_READ, KDGKBTYPE, null, 1) != null)
+			return fd;
+		fd.close();
+	}
+	return null;
+}
+
+let arg = ARGV[0];
+if (arg == null || arg == '-h' || arg == '--help')
+	die('usage: headscale-os-keymap <name> | <file.bmap> | -l');
+if (arg == '-l') {
+	list();
+	exit(0);
+}
+
+let path;
+if (index(arg, '/') >= 0)
+	path = arg;
+else if (match(arg, /^[A-Za-z0-9_.+-]+$/))
+	path = `${KEYMAP_DIR}/${arg}.bmap`;
+else
+	die(`invalid keymap name '${arg}'`);
+
+let data = fs.readfile(path);
+if (data == null)
+	die(`unknown keymap '${arg}' (${fs.error()}), see: headscale-os-keymap -l`);
+if (length(data) < HDR || substr(data, 0, 7) != 'bkeymap')
+	die(`${path}: not a binary keymap`);
+
+let tables = [];
+for (let t = 0; t < MAX_NR_KEYMAPS; t++)
+	if (ord(data, 7 + t))
+		push(tables, t);
+
+let payload = length(data) - HDR;
+if (!length(tables) || payload % (2 * length(tables)))
+	die(`${path}: truncated or corrupt keymap`);
+let nr_keys = payload / (2 * length(tables));
+if (nr_keys > 256)
+	die(`${path}: unsupported key count ${nr_keys}`);
+
+let vt = open_vt();
+if (!vt) {
+	print('headscale-os-keymap: no virtual terminal, nothing to do\n');
+	exit(0);
+}
+
+let off = HDR;
+for (let t in tables) {
+	for (let k = 0; k < nr_keys; k++, off += 2) {
+		// struct kbentry { u8 kb_table; u8 kb_index; u16 kb_value; }
+		let ent = chr(t, k, ord(data, off), ord(data, off + 1));
+		if (vt.ioctl(fs.IOC_DIR_WRITE, KDSKBENT, null, ent) == null)
+			die(`KDSKBENT table ${t} key ${k}: ${fs.error()}`);
+	}
+}
+vt.close();
+print(`headscale-os-keymap: loaded ${arg}\n`);

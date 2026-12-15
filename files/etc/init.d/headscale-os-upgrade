@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# A/B upgrades at boot (see /usr/sbin/headscale-os-upgrade):
+#   - a pending trial: restore the database if the new slot failed, or watch
+#     the new slot and commit it once healthy
+#   - a bundle dropped into headscale-os/upgrade/ on the SD card: install it
+#     in the background (headscale waits for it) and reboot into it
+# Runs after the storage is mounted and before headscale starts.
+
+START=14
+USE_PROCD=1
+
+. /lib/functions/headscale-os.sh
+
+start_service() {
+	/usr/sbin/headscale-os-upgrade --trial-boot
+	if [ -f /data/upgrade/trial ]; then
+		procd_open_instance trial
+		procd_set_param command /usr/sbin/headscale-os-upgrade --watch-trial
+		procd_close_instance
+	elif hsos_upgrade_bundle >/dev/null; then
+		touch "$HSOS_STATE/upgrade-running"
+		procd_open_instance dropin
+		procd_set_param command /bin/sh -c '/usr/sbin/headscale-os-upgrade --boot; rm -f /var/run/headscale-os/upgrade-running; /etc/init.d/headscale start; exec sleep 2147483647'
+		procd_close_instance
+	fi
+}

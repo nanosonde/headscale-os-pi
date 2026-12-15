@@ -1,0 +1,3 @@
+# SSH public keys allowed to log in as root, one per line, e.g.
+#   ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... alice@laptop
+# SSH is off unless SSH_ENABLE="1" is set in headscale-os.conf.

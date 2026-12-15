@@ -1,0 +1,69 @@
+#!/bin/sh
+# ddns-ip <4|6> <pid> [web <url> | dnscopy <name> [server]]: the public address, for ddns-scripts
+# (ip_source "script"), from DDNS_IP_SOURCE_IPV4/_IPV6:
+#   (nothing)        the uplink's own address (wan / wan6)
+#   web <url>        what that web service reports, asked over IPv<4|6> only
+#   dnscopy <name>   the A / AAAA record of another name, e.g. one the router keeps up to date,
+#                    from <server> if given (e.g. the name's authoritative one: no cache delay)
+# The last two are for a Pi behind a router with NAT.
+# Private addresses (RFC 1918, CGNAT, ULA, ...) are never printed, so a Pi behind a router
+# can't put one into the DNS. Waits for a public address as long as <pid> (the updater) runs.
+. /lib/functions/network.sh
+fam="$1" pid="$2" src="$3" arg="$4" server="$5"
+waiting=/var/run/ddns/ipv$fam.waiting
+
+public4() {
+	local o IFS=.
+	for o in $1; do [ "$o" -le 255 ] 2>/dev/null || return 1; done
+	case "$1" in
+		""|0.*|10.*|127.*|169.254.*|192.168.*|192.0.0.*|192.0.2.*|198.1[89].*|198.51.100.*|203.0.113.*) return 1 ;;
+		172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 1 ;;
+		100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 1 ;;
+		22[4-9].*|2[345][0-9].*) return 1 ;;
+	esac
+}
+# global unicast is 2000::/3; 2001:db8::/32 is documentation
+public6() { case "$1" in 2001:db8:*|2001:0db8:*) return 1 ;; [23]???:*) return 0 ;; *) return 1 ;; esac; }
+
+# addresses in a web service's answer (plain text or a small HTML page)
+web() {
+	local re
+	if [ "$fam" = 6 ]; then re='[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{0,4}){2,7}'; else re='([0-9]{1,3}\.){3}[0-9]{1,3}'; fi
+	curl -"$fam" -gfsSL --max-time 20 --max-redirs 3 --max-filesize 65536 --proto =http,https --proto-redir =https \
+		"$arg" 2>/dev/null | head -c 65536 | grep -oE "$re" | head -n 8 | tr 'A-F' 'a-f'
+}
+# addresses of another name in the DNS (busybox nslookup: "Address:" lines after "Name:")
+dnscopy() {
+	local t=a
+	[ "$fam" = 6 ] && t=aaaa
+	nslookup -type="$t" "$arg" $server 2>/dev/null | awk '/^Name:/ { n = 1 } n && /^Address/ { print $NF }' | head -n 8
+}
+
+while :; do
+	addrs=""
+	if [ "$src" = web ]; then
+		addrs="$(web)"
+		from=" from $arg"
+	elif [ "$src" = dnscopy ]; then
+		addrs="$(dnscopy)"
+		from=" from the DNS name $arg${server:+ (DNS server $server)}"
+	else
+		network_flush_cache
+		if [ "$fam" = 6 ]; then
+			network_get_ipaddrs6 addrs wan6
+		else
+			network_get_ipaddrs addrs wan
+		fi
+		from=""
+	fi
+	for a in $addrs; do
+		a="${a%%/*}"
+		"public$fam" "$a" && { rm -f "$waiting"; echo "$a"; exit 0; }
+	done
+	addrs="$(echo $addrs)"
+	[ -f "$waiting" ] || { mkdir -p "${waiting%/*}"; logger -t headscale-os-ddns -p daemon.notice "IPv$fam: waiting for a public address (now: ${addrs:-none}$from)"; }
+	echo "${addrs:-none}$from" > "$waiting"
+	# a web service or the DNS is asked less often
+	if [ -n "$src" ]; then sleep 60; else sleep 15; fi
+	kill -0 "$pid" 2>/dev/null || exit 1
+done

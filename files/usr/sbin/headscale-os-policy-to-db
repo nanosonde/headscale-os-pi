@@ -1,0 +1,109 @@
+#!/bin/sh
+# Move the headscale ACL policy from policy.hujson (policy.mode: file) into
+# headscale's database (policy.mode: database). Both files are in the settings
+# folder on the SD card (headscale-os/config.yaml, headscale-os/policy.hujson).
+# The policy can then be managed with `headscale policy get/set` and through
+# the headscale API, e.g. by a desktop admin tool.
+#
+#   headscale-os-policy-to-db [--yes]
+#
+# Steps:
+#   1. stop headscale and check policy.hujson
+#   2. back up config.yaml to config.yaml.bak-<time> and set policy.mode: database
+#      (on the SD card too)
+#   3. import policy.hujson into the database (replacing any policy already in it)
+#      and rename it to policy.hujson.imported
+#   4. start headscale and store the policy again with its comments
+# If a step fails before the import, the original state is restored.
+
+. /lib/functions/headscale-os.sh
+
+CONFIG=$HEADSCALE_OS_HS_CONFIG
+POLICY=$HEADSCALE_OS_POLICY_FILE
+
+die() { echo "headscale-os-policy-to-db: $*" >&2; exit 1; }
+
+[ "$(id -u)" = 0 ] || die "run as root"
+[ -f /var/run/headscale-os/data-ok ] || die "the storage is not ready (see /var/run/headscale-os/status)"
+[ -f "$CONFIG" ] || die "$CONFIG not found"
+
+mode="$(headscale_os_policy_mode "$CONFIG")"
+[ "$mode" = database ] && { echo "policy.mode is already database: nothing to do."; exit 0; }
+[ "$mode" = file ] || die "unexpected policy.mode '$mode' in $CONFIG"
+[ -f "$POLICY" ] || die "$POLICY not found"
+
+if [ "${1:-}" != "--yes" ]; then
+	echo "This switches headscale to policy.mode: database:"
+	echo "  - headscale is stopped for a few seconds"
+	echo "  - $CONFIG is backed up and changed"
+	echo "  - $POLICY is imported into the database and renamed to policy.hujson.imported"
+	echo "Afterwards, change the policy with 'headscale policy set -f FILE' or through the API."
+	printf "Continue? [y/N] "
+	read -r answer
+	case "$answer" in y | Y | yes) ;; *) die "aborted" ;; esac
+fi
+
+was_running=0
+hsos_headscale_running && was_running=1
+service headscale stop
+i=0
+while hsos_headscale_running; do
+	[ $i -ge 30 ] && die "headscale did not stop"
+	sleep 1
+	i=$((i + 1))
+done
+
+restart_old() { [ $was_running = 1 ] && service headscale start; }
+
+# shellcheck disable=SC2086
+headscale --config "$CONFIG" policy check -f "$POLICY" $HEADSCALE_OS_HS_OFFLINE ||
+	{ restart_old; die "$POLICY is not a valid policy; nothing was changed"; }
+
+backup="$CONFIG.bak-$(date +%Y%m%d-%H%M%S)"
+cp -p "$CONFIG" "$backup" || { restart_old; die "cannot back up $CONFIG"; }
+
+# Set "mode: database" inside the policy block; add it if the block has no mode.
+awk '
+	/^policy:/ { print; p = 1; done = 0; next }
+	p && /^[^[:space:]#]/ { if (!done) print "  mode: database"; p = 0; done = 1 }
+	p && $1 == "mode:" { sub(/mode:.*/, "mode: database"); done = 1 }
+	{ print }
+	END { if (p && !done) print "  mode: database" }
+' "$backup" > "$CONFIG.new" &&
+	chown headscale:headscale "$CONFIG.new" && chmod 0640 "$CONFIG.new" &&
+	mv "$CONFIG.new" "$CONFIG" ||
+	{ rm -f "$CONFIG.new"; restart_old; die "cannot write $CONFIG"; }
+
+if [ "$(headscale_os_policy_mode "$CONFIG")" != database ]; then
+	cp -p "$backup" "$CONFIG"
+	restart_old
+	die "could not set policy.mode in $CONFIG (no 'policy:' block?); edit it by hand"
+fi
+
+# the SD card's copy is authoritative (copied to $CONFIG at every boot)
+if ! hsos_fat_put "$backup" "headscale-os/${backup##*/}" || ! hsos_fat_put "$CONFIG" headscale-os/config.yaml; then
+	cp -p "$backup" "$CONFIG"
+	restart_old
+	die "cannot write headscale-os/config.yaml on the SD card; nothing was changed"
+fi
+
+out="$(headscale_os_policy_import "$POLICY")" || {
+	cp -p "$backup" "$CONFIG"
+	hsos_fat_put "$backup" headscale-os/config.yaml
+	restart_old
+	die "import failed, $CONFIG restored: $out"
+}
+mv "$POLICY" "$POLICY.imported"
+[ -f "$HSOS_USER/policy.hujson" ] && hsos_fat_mv headscale-os/policy.hujson headscale-os/policy.hujson.imported
+
+service headscale start
+echo "Waiting for headscale..."
+if headscale_os_policy_restore_comments "$POLICY.imported"; then
+	echo "Done. The ACL policy is now stored in headscale's database."
+else
+	echo "headscale did not answer within 2 minutes. The policy is imported, but its comments may be missing." >&2
+	echo "Check 'logread -e headscale', then run: headscale policy set -f $POLICY.imported" >&2
+fi
+echo "Config backup: headscale-os/${backup##*/} on the SD card"
+echo "Show the policy:   headscale policy get"
+echo "Change it:         headscale policy get > /tmp/p.hujson; nano /tmp/p.hujson; headscale policy set -f /tmp/p.hujson"

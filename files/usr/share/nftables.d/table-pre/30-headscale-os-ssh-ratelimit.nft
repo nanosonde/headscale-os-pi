@@ -1,0 +1,17 @@
+# headscale-os: per-source state for the SSH rate limit on the uplink
+# (rules in ../chain-pre/input_wan/30-headscale-os-ssh-ratelimit.nft).
+# An entry expires 5 minutes after the last new connection from its source.
+
+set ssh_ratelimit4 {
+	type ipv4_addr
+	size 65536
+	flags dynamic, timeout
+	timeout 5m
+}
+
+set ssh_ratelimit6 {
+	type ipv6_addr
+	size 65536
+	flags dynamic, timeout
+	timeout 5m
+}

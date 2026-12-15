@@ -1,0 +1,1219 @@
+#!/bin/sh /etc/rc.common
+# Apply the settings from the FAT settings folder (/boot/headscale-os/) and the
+# state on the data partition (/data), mounted by headscale-os-storage.
+#
+# Runs after headscale-os-storage and before firewall, dropbear and network,
+# so that SSH keys, firewall allow-lists and network settings are in place
+# before those services start.
+#
+# Files from the FAT partition may come from Windows editors: they are copied
+# without BOM and CR line endings (hsos_normalize) before anything reads them.
+#
+# Fail closed: if the storage is not ready, $HSOS_STATE/data-ok is not created
+# and headscale refuses to start.
+#
+# Kernel command line options:
+#   headscale-os.netwait=SECONDS  how long to wait for a wired uplink device
+#                                 with NET_DEVICE "auto" (default 20; USB adapters)
+
+START=13
+STOP=95
+
+. /lib/functions/headscale-os.sh
+
+DATA=$HSOS_DATA
+STATE_DIR=$HSOS_STATE
+STATUS_FILE=$STATE_DIR/status
+HS_UID=900
+HS_GID=900
+
+msg() { hsos_msg headscale-os-data "$1" "$2"; }
+
+fail() {
+	msg crit "FAIL-CLOSED: $1 - headscale will not be started"
+	echo "FAIL: $1" > "$STATUS_FILE"
+	return 1
+}
+
+conf_get() { hsos_conf_get "$1"; }
+
+# from_fat <name in the settings folder> <destination> <mode>: normalised copy
+from_fat() {
+	[ -f "$HSOS_USER/$1" ] || return 1
+	hsos_normalize "$HSOS_USER/$1" "$2.tmp" && chmod "$3" "$2.tmp" && mv -f "$2.tmp" "$2"
+}
+
+apply_ssh() {
+	local kt key
+	mkdir -p "$DATA/ssh" /etc/dropbear
+	chmod 0700 "$DATA/ssh"
+
+	# persistent host keys, so the server identity survives reboots
+	for kt in ed25519 ecdsa rsa; do
+		key="$DATA/ssh/dropbear_${kt}_host_key"
+		if [ ! -s "$key" ]; then
+			dropbearkey -t "$kt" -f "$key" >/dev/null 2>&1 || { rm -f "$key"; continue; }
+		fi
+		cp "$key" "/etc/dropbear/dropbear_${kt}_host_key"
+		chmod 0600 "/etc/dropbear/dropbear_${kt}_host_key"
+	done
+
+	rm -f /etc/dropbear/authorized_keys
+	from_fat authorized_keys /etc/dropbear/authorized_keys 0600
+	if ! grep -qE '^[[:space:]]*(ssh-|ecdsa-|sk-)' /etc/dropbear/authorized_keys 2>/dev/null; then
+		[ "$(conf_get SSH_ENABLE)" = 1 ] && msg warn "no key in headscale-os/authorized_keys - SSH login is impossible"
+	fi
+}
+
+auto_netdev() {
+	# The first wired device: eth*, then en* (predictable USB names), then usb*
+	# (cdc_ether / rndis adapters).
+	local p d
+	for p in 'eth*' 'en*' 'usb*'; do
+		for d in /sys/class/net/$p; do
+			[ -e "$d" ] && hsos_is_wired "${d##*/}" && { echo "${d##*/}"; return 0; }
+		done
+	done
+	return 1
+}
+
+apply_netdev() {
+	# NET_DEVICE: "auto" (default) = the first wired device, waiting for a USB
+	# adapter to appear; or a device name. The hotplug handler
+	# /etc/hotplug.d/net/30-headscale-os switches "auto" over to an adapter
+	# that appears later or is replugged.
+	local dev wait i=0 how
+	dev="$(conf_get NET_DEVICE)"
+	if [ -z "$dev" ] || [ "$dev" = auto ]; then
+		wait="$(hsos_cmdline_opt headscale-os.netwait)" || wait=20
+		until dev="$(auto_netdev)"; do
+			[ "$i" -ge "$wait" ] && break
+			[ "$i" = 0 ] && msg notice "waiting up to ${wait}s for a wired network device (USB Ethernet adapter?)"
+			sleep 1
+			i=$((i + 1))
+		done
+		if [ -n "$dev" ]; then
+			how=auto
+		else
+			dev=eth0 how="auto, not found yet"
+			msg err "no wired network device found - connect an Ethernet cable or a USB Ethernet adapter"
+		fi
+		echo auto > "$STATE_DIR/uplink-mode"
+	else
+		case "$dev" in
+			*[!A-Za-z0-9._-]*) msg err "invalid NET_DEVICE '$dev' - using auto detection"; rm -f "$STATE_DIR/uplink-mode"; return 1 ;;
+		esac
+		how=NET_DEVICE
+		echo fixed > "$STATE_DIR/uplink-mode"
+	fi
+	uci set network.wan.device="$dev"
+	[ "$(uci -q get network.wan6)" = interface ] && uci set network.wan6.device="$dev"
+	uci commit network
+	echo "$dev ($how)" > "$STATE_DIR/uplink"
+	msg notice "uplink device: $dev ($how)"
+}
+
+apply_conf() {
+	# Simple settings from headscale-os.conf (shell variable syntax).
+	# SSH, remote syslog and WireGuard are OFF unless switched on explicitly:
+	#   SSH_ENABLE="1"                             SSH on (default off)
+	#   SSH_ALLOW_FROM="192.0.2.0/24 2001:db8::/32"  sources allowed on the uplink
+	#                                              ("any" or unset = everywhere,
+	#                                              "none" = uplink closed); new
+	#                                              connections are rate limited
+	#                                              per source (nftables.d includes)
+	#   SSH_BAN_TIME="24h"                         sources of bot logins are blocked
+	#                                              this long (see apply_ssh_ban)
+	#   LOG_ENABLE="1"                             remote syslog on (default off)
+	#   LOG_IP="192.0.2.20"  LOG_PORT="514"  LOG_PROTO="udp"
+	#   WG_ENABLE="1"                              WireGuard tunnel on (default off)
+	#   WG_MODE="client"                           client or server
+	#   WG_ADDRESS, WG_PEER_*, WG_KEEPALIVE, WG_LISTEN_PORT, WG_PEER<n>_*,
+	#   WG_SSH_ALLOW_FROM                          (see apply_wireguard)
+	#   NET_DEVICE="auto"                          uplink device (see apply_netdev)
+	#   NET_IPV4, NET_IPV4_GATEWAY, NET_IPV6,
+	#   NET_IPV6_GATEWAY, NET_DNS                  static uplink addresses (see apply_net)
+	#   DDNS_*                                     dynamic DNS (see apply_ddns)
+	#   NTP_SERVERS="0.pool.ntp.org ..."           time servers (default: OpenWrt's)
+	#   KEYMAP="de-latin1-nodeadkeys"              console keyboard layout
+	local conf="$HSOS_CONF" ssh_on=0 log_on=0 wg_on=0
+	local allow keymap cidr wg_ssh="" ssh_info ban_info ntp s
+	if [ -f "$conf" ]; then
+		switch_on SSH_ENABLE && ssh_on=1
+		switch_on LOG_ENABLE && log_on=1
+		switch_on WG_ENABLE && wg_on=1
+		allow="$(conf_get SSH_ALLOW_FROM)"
+		keymap="$(conf_get KEYMAP)"
+		ntp="$(conf_get NTP_SERVERS)"
+	fi
+
+	# headscale-os-keymap resolves the precedence (kernel command line first)
+	[ -n "$keymap" ] && /etc/init.d/headscale-os-keymap start
+
+	apply_netdev
+	[ -f "$conf" ] && apply_net
+
+	if [ -n "$ntp" ]; then
+		for s in $ntp; do
+			case "$s" in
+				-*|*[!0-9A-Za-z.:-]*) msg err "invalid NTP_SERVERS '$ntp' - OpenWrt's defaults are used"; ntp=""; break ;;
+			esac
+		done
+	fi
+	if [ -n "$ntp" ]; then
+		uci -q delete system.ntp.server
+		for s in $ntp; do uci add_list system.ntp.server="$s"; done
+		uci commit system
+		msg notice "time servers: $ntp"
+	fi
+
+	# --- SSH on the uplink: open with SSH_ENABLE=1, unless SSH_ALLOW_FROM=none ---
+	# Unset means "any": the user narrows it or switches SSH off afterwards.
+	# /usr/share/nftables.d limits new connections per source in any case.
+	uci -q delete firewall.ssh.src_ip
+	uci set firewall.ssh.enabled='0'
+	ssh_info=""
+	if [ "$ssh_on" = 1 ]; then
+		case "$allow" in
+			none) ;;
+			""|any)
+				uci set firewall.ssh.enabled='1'
+				ssh_info="uplink from anywhere"
+				;;
+			*)
+				if valid_src_list "$allow"; then
+					for cidr in $allow; do
+						uci add_list firewall.ssh.src_ip="$cidr"
+					done
+					uci set firewall.ssh.enabled='1'
+					ssh_info="uplink from $allow"
+				else
+					msg err "invalid SSH_ALLOW_FROM '$allow' - SSH closed on the uplink"
+				fi
+				;;
+		esac
+	elif [ -n "$allow" ]; then
+		msg notice "SSH_ALLOW_FROM is set, but SSH_ENABLE is not 1 - ignored"
+	fi
+	uci commit firewall
+
+	# --- remote syslog: off unless LOG_ENABLE=1 (also over a system override) ---
+	if [ "$log_on" = 1 ]; then
+		apply_remote_log "$(conf_get LOG_IP)" "$(conf_get LOG_PORT)" "$(conf_get LOG_PROTO)"
+	else
+		[ -f "$conf" ] && [ -n "$(conf_get LOG_IP)$(conf_get LOG_PORT)$(conf_get LOG_PROTO)" ] \
+			&& msg notice "LOG_* settings are set, but LOG_ENABLE is not 1 - remote syslog off"
+		uci -q delete system.@system[0].log_ip
+		uci commit system
+	fi
+
+	# --- WireGuard: off unless WG_ENABLE=1 ---
+	rm -f "$STATE_DIR/wireguard"
+	uci -q delete firewall.ssh_wg
+	uci -q delete firewall.wg_in
+	if [ "$wg_on" = 1 ]; then
+		apply_wireguard "$ssh_on" && wg_ssh="$(uci -q get firewall.ssh_wg.name)"
+	elif [ -f "$conf" ] && [ -n "$(conf_get WG_ADDRESS)$(conf_get WG_PEER_PUBLIC_KEY)$(conf_get WG_PEER_ENDPOINT)$(wg_peer_numbers)" ]; then
+		msg notice "WG_* settings are set, but WG_ENABLE is not 1 - no WireGuard tunnel"
+	fi
+	[ -f "$conf" ] && apply_tunnel_only "$(wg_all_allowed_ips)"
+	uci commit firewall
+	if [ -n "$wg_ssh" ]; then
+		local wgsrc
+		wgsrc="$(uci -q get firewall.ssh_wg.src_ip)"
+		ssh_info="${ssh_info:+$ssh_info, }WireGuard tunnel from ${wgsrc:-any tunnel source}"
+	fi
+
+	apply_console_root
+
+	# --- dropbear runs only when SSH is enabled and reachable somewhere ---
+	if [ "$ssh_on" = 1 ] && [ -n "$ssh_info" ]; then
+		uci set dropbear.main.enable='1'
+		ban_info=""
+		apply_ssh_ban "$(uci -q get firewall.ssh.enabled)"
+		echo "on: $ssh_info${ban_info:+; $ban_info}" > "$STATE_DIR/ssh"
+		msg notice "SSH on: $ssh_info"
+	else
+		uci set dropbear.main.enable='0'
+		apply_ssh_ban 0
+		if [ "$ssh_on" = 1 ]; then
+			echo "off: SSH_ENABLE=1, but no source is allowed (SSH_ALLOW_FROM=none or invalid, no WG_SSH_ALLOW_FROM)" > "$STATE_DIR/ssh"
+			msg warn "SSH_ENABLE=1, but no source is allowed - SSH stays off"
+		else
+			echo "off (SSH_ENABLE is not 1)" > "$STATE_DIR/ssh"
+			msg notice "SSH off (SSH_ENABLE is not 1)"
+		fi
+	fi
+	uci commit dropbear
+
+	apply_ddns
+}
+
+apply_ssh_ban() {
+	# apply_ssh_ban <1 if SSH is open on the uplink>: banIP follows the log and
+	# blocks a source on the uplink for SSH_BAN_TIME (default 24h, "0" = off)
+	# as soon as dropbear logs a login that only a bot makes: a user name that
+	# does not exist, several user names, or a failed login as root (login is
+	# key-only, so a failure means a client without a valid key). Blocked
+	# sources still reach headscale (443/tcp, 3478/udp); everything else is
+	# closed anyway. The uplink's own subnet is never blocked, the WireGuard
+	# tunnel is not affected (in server mode its port stays reachable, too),
+	# and a reboot lifts all bans. Sets ban_info.
+	# A whole-file override uci/banip replaces this.
+	local open="$1" t dev wgport
+	if [ -f "$HSOS_USER/uci/banip" ]; then
+		ban_info="banIP from uci/banip"
+		return 0
+	fi
+	t="$(conf_get SSH_BAN_TIME)"
+	t="${t:-24h}"
+	case "$t" in
+		0) ;;
+		[1-9]*[smhd]) case "${t%?}" in *[!0-9]*) t=bad ;; esac ;;
+		*) t=bad ;;
+	esac
+	if [ "$t" = bad ]; then
+		msg err "invalid SSH_BAN_TIME '$(conf_get SSH_BAN_TIME)' (a number with s, m, h or d, or 0) - 24h is used"
+		t=24h
+	fi
+	if [ "$open" != 1 ] || [ "$t" = 0 ]; then
+		uci set banip.global.ban_enabled='0'
+		uci commit banip
+		[ "$open" = 1 ] && ban_info="no bans (SSH_BAN_TIME=0)"
+		return 0
+	fi
+	dev="$(uci -q get network.wan.device)"
+	wgport="$(uci -q get firewall.wg_in.dest_port)"
+	cat > /etc/config/banip <<EOT
+# written by headscale-os-data at every boot from SSH_BAN_TIME (see apply_ssh_ban)
+config banip 'global'
+	option ban_enabled '1'
+	option ban_autodetect '0'
+	option ban_protov4 '1'
+	option ban_protov6 '1'
+	list ban_ifv4 'wan'
+$( [ "$(uci -q get network.wan6)" = interface ] && printf "\tlist ban_ifv6 'wan6'\n" )
+	list ban_dev '${dev:-eth0}'
+	list ban_trigger 'wan'
+	option ban_fetchcmd 'uclient-fetch'
+	option ban_allowflag 'tcp 443 udp 3478${wgport:+ $wgport}'
+	option ban_icmplimit '0'
+	option ban_synlimit '0'
+	option ban_udplimit '0'
+	option ban_autoallowlist '1'
+	option ban_autoallowuplink 'subnet'
+	option ban_autoblocklist '0'
+	option ban_autoblocksubnet '0'
+	option ban_nftexpiry '$t'
+	option ban_logcount '1'
+	option ban_loglimit '100'
+	list ban_logterm 'Login attempt for nonexistent user'
+	list ban_logterm 'Client trying multiple usernames'
+	list ban_logterm 'Max auth tries reached - user .is invalid.'
+	list ban_logterm 'Exit before auth from .*(user .root., [1-9][0-9]* fails)'
+EOT
+	ban_info="bots blocked for $t (banIP)"
+	msg notice "SSH bans: sources of bot logins are blocked on the uplink for $t"
+}
+
+apply_console_root() {
+	# The console menu's "root shell" needs no password: whoever has the
+	# console can edit the kernel command line anyway (see README, Console).
+	# Root has no usable password, so SSH stays key-only (dropbear also has
+	# PasswordAuth=0, RootPasswordAuth=0).
+	sed -i 's|^root:[^:]*:|root:*:|' /etc/shadow
+}
+
+apply_tunnel_only() {
+	# apply_tunnel_only <prefixes>: the tunnel's prefixes (WG_PEER_ALLOWED_IPS,
+	# WG_PEER<n>_ALLOWED_IPS) are never reached over the uplink. Without the
+	# tunnel (WG_ENABLE off, invalid WG_* settings) traffic to them would
+	# follow the default route in plain text, e.g. syslog to
+	# LOG_IP="10.99.0.1". Applies whenever the prefixes are set, whatever
+	# WG_ENABLE and WG_MODE say. Replies to inbound uplink connections
+	# (established) are not affected.
+	local allowed="$1" c i=0
+	while uci -q delete "firewall.wg_only$i"; do i=$((i + 1)); done
+	[ -n "$allowed" ] || return 0
+	# one rule per prefix: they may overlap, which a set in one rule must not
+	i=0
+	for c in $allowed; do
+		if ! valid_cidr_list "$c"; then
+			msg err "WireGuard: allowed IP '$c' is invalid - traffic to it can't be kept off the uplink"
+			continue
+		fi
+		uci set "firewall.wg_only$i=rule"
+		uci set "firewall.wg_only$i.name=Tunnel-Only-Prefixes"
+		uci set "firewall.wg_only$i.dest=wan"
+		uci set "firewall.wg_only$i.proto=all"
+		uci set "firewall.wg_only$i.dest_ip=$c"
+		uci set "firewall.wg_only$i.target=REJECT"
+		i=$((i + 1))
+	done
+	case "$(cat "$STATE_DIR/wireguard" 2>/dev/null)" in
+		configured*) ;;
+		*) msg warn "WireGuard tunnel not active: traffic to $allowed is blocked, not sent over the uplink" ;;
+	esac
+}
+
+switch_on() {
+	# switch_on <VAR>: true if VAR="1" in headscale-os.conf; "0" or unset = off
+	local v
+	v="$(conf_get "$1")"
+	case "$v" in
+		1) return 0 ;;
+		""|0) return 1 ;;
+	esac
+	msg err "$1='$v' is not 0 or 1 - treated as 0 (off)"
+	return 1
+}
+
+valid_src_list() {
+	# valid_src_list <list>: space separated IPv4/IPv6 addresses or prefixes
+	local c
+	[ -n "$1" ] || return 1
+	for c in $1; do
+		case "$c" in
+			*[!0-9A-Fa-f.:/]*|*/*/*|/*|*/) return 1 ;;
+		esac
+		case "$c" in */*) case "${c#*/}" in *[!0-9]*) return 1 ;; esac ;; esac
+	done
+}
+
+valid_ipv4() {
+	# valid_ipv4 <addr>: dotted quad, every octet 0-255
+	local IFS=. o n=0
+	case "$1" in *[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+	for o in $1; do
+		[ "${#o}" -le 3 ] && [ "$o" -le 255 ] || return 1
+		n=$((n + 1))
+	done
+	[ "$n" -eq 4 ]
+}
+
+valid_ipv6() {
+	# valid_ipv6 <addr>: hex groups separated by ':', at most one '::'
+	local IFS=: g n=0
+	case "$1" in
+		*:*) ;;
+		*) return 1 ;;
+	esac
+	case "$1" in *[!0-9A-Fa-f:]*|*:::*|*::*::*|:[!:]*|*[!:]:) return 1 ;; esac
+	for g in $1; do
+		[ "${#g}" -le 4 ] || return 1
+		[ -n "$g" ] && n=$((n + 1))
+	done
+	case "$1" in
+		*::*) [ "$n" -le 7 ] ;;
+		*) [ "$n" -eq 8 ] ;;
+	esac
+}
+
+valid_prefix() {
+	# valid_prefix <4|6> <addr/len>: one address of that family with a prefix length
+	local len="${2#*/}" max=32
+	[ "$1" = 6 ] && max=128
+	case "$2" in */*/*|*/) return 1 ;; */*) ;; *) return 1 ;; esac
+	case "$len" in *[!0-9]*) return 1 ;; esac
+	[ "$len" -ge 1 ] && [ "$len" -le "$max" ] || return 1
+	"valid_ipv$1" "${2%/*}"
+}
+
+valid_ifaceid() {
+	# valid_ifaceid <id>: an IPv6 interface ID in the lower 64 bits, e.g. ::253
+	local IFS=: g n=0
+	case "$1" in ::*) ;; *) return 1 ;; esac
+	[ "$1" != "::" ] && valid_ipv6 "$1" || return 1
+	for g in $1; do [ -n "$g" ] && n=$((n + 1)); done
+	[ "$n" -le 4 ]
+}
+
+valid_addr_list() {
+	# valid_addr_list <4|6> <list>: IPv4: exactly one address/len;
+	# IPv6: one or more address/len, separated by spaces, no duplicates
+	local fam="$1" a n=0 seen=" "
+	for a in $2; do
+		valid_prefix "$fam" "$a" || return 1
+		case "$seen" in *" ${a%/*} "*) return 1 ;; esac
+		seen="$seen${a%/*} "
+		n=$((n + 1))
+	done
+	[ "$n" -ge 1 ] && { [ "$fam" = 6 ] || [ "$n" -eq 1 ]; }
+}
+
+ipv6_off() {
+	# NET_IPV6="off": no IPv6 on the uplink. Interface wan6 (DHCPv6, SLAAC)
+	# is removed and the uplink device gets ipv6 '0' (disable_ipv6: not even
+	# a link-local address). The tailnet's own IPv6 prefixes are not affected.
+	local dev s i=0
+	uci -q delete network.wan6
+	uci -q del_list firewall.wan.network='wan6' && uci commit firewall
+	dev="$(uci -q get network.wan.device)"
+	if [ -z "$dev" ]; then
+		msg err "NET_IPV6=off: interface wan has no device - IPv6 not disabled on the device"
+		return 0
+	fi
+	# reuse a device section for it (e.g. from a network override), or add one
+	s=""
+	while [ "$(uci -q get "network.@device[$i]")" = device ]; do
+		[ "$(uci -q get "network.@device[$i].name")" = "$dev" ] && { s="@device[$i]"; break; }
+		i=$((i + 1))
+	done
+	if [ -z "$s" ]; then
+		s=uplink_dev
+		uci set network.$s=device
+		uci set "network.$s.name=$dev"
+	fi
+	uci set "network.$s.ipv6=0"
+}
+
+apply_net() {
+	# Static uplink addresses: interface wan (IPv4) and wan6 (IPv6). An unset
+	# family stays on DHCP / DHCPv6 (+ SLAAC). An invalid setting is reported
+	# and that family stays on DHCP, so a typo doesn't take the box offline
+	# where DHCP would have worked.
+	#   NET_IPV4="192.0.2.10/24"         NET_IPV4_GATEWAY="192.0.2.1"
+	#   NET_IPV6="2001:db8::10/64 fd00::10/64"  NET_IPV6_GATEWAY="2001:db8::1"
+	#                                    (IPv6: several addresses, e.g. GUA + ULA)
+	#   NET_IPV6="off"                   no IPv6 on the uplink (see ipv6_off)
+	#   NET_DNS="192.0.2.1 2001:db8::1"  replaces the DNS servers from DHCP/DHCPv6;
+	#                                    IPv4 servers go on wan, IPv6 on wan6
+	# Automatic IPv6 (NET_IPV6 unset), options of OpenWrt's dhcpv6 protocol:
+	#   NET_IPV6_IFACEID="::253"         SLAAC interface ID (ip6ifaceid; default:
+	#                                    that of the link-local address, EUI-64)
+	#   NET_IPV6_REQADDRESS="none"       DHCPv6 address: try (default), force, none
+	#   NET_IPV6_PEERDNS="0"             DNS servers from DHCPv6 / RA (default 1)
+	local v4 gw4 v6 gw6 dns d fam iface addr gw dhcp info=""
+	local ifid reqaddr peerdns6 dns4 dns6
+	v4="$(conf_get NET_IPV4)"
+	gw4="$(conf_get NET_IPV4_GATEWAY)"
+	v6="$(conf_get NET_IPV6)"
+	gw6="$(conf_get NET_IPV6_GATEWAY)"
+	dns="$(conf_get NET_DNS)"
+	ifid="$(conf_get NET_IPV6_IFACEID)"
+	reqaddr="$(conf_get NET_IPV6_REQADDRESS)"
+	peerdns6="$(conf_get NET_IPV6_PEERDNS)"
+	[ -n "$v4$gw4$v6$gw6$dns$ifid$reqaddr$peerdns6" ] || return 0
+
+	for d in $dns; do
+		valid_ipv4 "$d" || valid_ipv6 "$d" || {
+			msg err "NET_DNS '$dns' is invalid (addresses only, no prefixes) - ignored"
+			dns=""
+			break
+		}
+	done
+
+	if [ "$v6" = off ]; then
+		ipv6_off
+		v6="" gw6=""
+		info="IPv6 off"
+		[ -n "$(conf_get NET_IPV6_GATEWAY)$ifid$reqaddr$peerdns6" ] \
+			&& msg notice "NET_IPV6=off - the other NET_IPV6_* settings are ignored"
+		ifid="" reqaddr="" peerdns6=""
+	fi
+
+	for fam in 4 6; do
+		if [ "$fam" = 4 ]; then
+			iface=wan addr="$v4" gw="$gw4" dhcp=DHCP
+		else
+			iface=wan6 addr="$v6" gw="$gw6" dhcp=DHCPv6
+		fi
+		if [ -z "$addr" ]; then
+			[ -n "$gw" ] && msg notice "NET_IPV${fam}_GATEWAY is set, but NET_IPV$fam is not - ignored"
+			continue
+		fi
+		if [ "$(uci -q get "network.$iface")" != interface ]; then
+			msg err "NET_IPV$fam needs interface '$iface' in /etc/config/network - ignored"
+			continue
+		fi
+		if ! valid_addr_list "$fam" "$addr"; then
+			if [ "$fam" = 4 ]; then
+				msg err "NET_IPV4 '$addr' must be one address with prefix length - $iface stays on DHCP"
+			else
+				msg err "NET_IPV6 '$addr' must be addresses with prefix length, separated by spaces - $iface stays on DHCPv6"
+			fi
+			continue
+		fi
+		if [ -n "$gw" ] && ! "valid_ipv$fam" "$gw"; then
+			msg err "NET_IPV${fam}_GATEWAY '$gw' is invalid - $iface stays on $dhcp"
+			continue
+		fi
+		uci set "network.$iface.proto=static"
+		for d in ipaddr netmask gateway ip6addr ip6gw ip6prefix; do
+			uci -q delete "network.$iface.$d"
+		done
+		if [ "$fam" = 4 ]; then
+			uci set "network.$iface.ipaddr=$addr"
+			[ -n "$gw" ] && uci set "network.$iface.gateway=$gw"
+		else
+			for d in $addr; do
+				uci add_list "network.$iface.ip6addr=$d"
+			done
+			[ -n "$gw" ] && uci set "network.$iface.ip6gw=$gw"
+		fi
+		[ -n "$gw" ] || msg warn "NET_IPV$fam without NET_IPV${fam}_GATEWAY - no IPv$fam default route"
+		info="${info:+$info, }IPv$fam $addr${gw:+ via $gw}"
+	done
+
+	# --- automatic IPv6 (DHCPv6 + SLAAC) options ---
+	if [ -n "$ifid$reqaddr$peerdns6" ]; then
+		if [ "$(uci -q get network.wan6.proto)" != dhcpv6 ]; then
+			msg notice "NET_IPV6_IFACEID/REQADDRESS/PEERDNS apply only to automatic IPv6 (NET_IPV6 unset) - ignored"
+		else
+			if [ -n "$ifid" ]; then
+				if valid_ifaceid "$ifid"; then
+					# ip6ifaceid: dhcpv6.sh (OpenWrt 25.12) no longer gets "ifaceid"
+					uci -q delete network.wan6.ifaceid
+					uci set "network.wan6.ip6ifaceid=$ifid"
+					info="${info:+$info, }IPv6 interface ID $ifid"
+				else
+					msg err "NET_IPV6_IFACEID '$ifid' must be an interface ID like ::253 (lower 64 bits) - ignored"
+				fi
+			fi
+			case "$reqaddr" in
+				"") ;;
+				try|force|none)
+					uci set "network.wan6.reqaddress=$reqaddr"
+					info="${info:+$info, }DHCPv6 address $reqaddr"
+					;;
+				*) msg err "NET_IPV6_REQADDRESS '$reqaddr' is not try, force or none - ignored" ;;
+			esac
+			case "$peerdns6" in
+				"") ;;
+				0|1)
+					if [ -n "$dns" ]; then
+						[ "$peerdns6" = 1 ] && msg notice "NET_IPV6_PEERDNS=1 is overridden by NET_DNS"
+					else
+						uci set "network.wan6.peerdns=$peerdns6"
+						[ "$peerdns6" = 0 ] && info="${info:+$info, }no DNS from IPv6"
+					fi
+					;;
+				*) msg err "NET_IPV6_PEERDNS '$peerdns6' is not 0 or 1 - ignored" ;;
+			esac
+		fi
+	fi
+
+	if [ -n "$dns" ]; then
+		for iface in wan wan6; do
+			[ "$(uci -q get "network.$iface")" = interface ] || continue
+			uci -q delete "network.$iface.dns"
+			uci set "network.$iface.peerdns=0"
+		done
+		for d in $dns; do
+			case "$d" in *:*) iface=wan6 ;; *) iface=wan ;; esac
+			if [ "$(uci -q get "network.$iface")" = interface ]; then
+				uci add_list "network.$iface.dns=$d"
+			else
+				if [ "$iface" = wan6 ] && [ "$(conf_get NET_IPV6)" = off ]; then
+					msg notice "NET_DNS: $d ignored, IPv6 is off"
+				else
+					msg err "NET_DNS: no interface '$iface' for $d - ignored"
+				fi
+			fi
+		done
+		info="${info:+$info, }DNS $dns"
+	else
+		# DNS from DHCPv4 / DHCPv6+RA, unless static or switched off
+		dns4=0 dns6=0
+		[ "$(uci -q get network.wan.proto)" = dhcp ] && [ "$(uci -q get network.wan.peerdns)" != 0 ] && dns4=1
+		[ "$(uci -q get network.wan6.proto)" = dhcpv6 ] && [ "$(uci -q get network.wan6.peerdns)" != 0 ] && dns6=1
+		[ -n "$(uci -q get network.wan.dns)$(uci -q get network.wan6.dns)" ] && dns4=1
+		[ "$dns4$dns6" = 00 ] && msg warn "no DNS server: neither IPv4 nor IPv6 gets one automatically - set NET_DNS"
+	fi
+	uci commit network
+	[ -n "$info" ] && msg notice "uplink: $info"
+}
+
+wg_fail() {
+	msg err "WireGuard: $1 - tunnel not configured"
+	echo "not configured: $1" > "$STATE_DIR/wireguard"
+	return 0
+}
+
+valid_cidr_list() {
+	# valid_cidr_list <list>: space separated IPv4/IPv6 prefixes, no /0
+	local c
+	[ -n "$1" ] || return 1
+	for c in $1; do
+		case "$c" in
+			*:*) valid_prefix 6 "$c" || return 1 ;;
+			*) valid_prefix 4 "$c" || return 1 ;;
+		esac
+	done
+}
+
+valid_port() {
+	case "$1" in ""|*[!0-9]*|??????*) return 1 ;; esac
+	[ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+valid_wg_key() {
+	# 32 bytes in base64. The last character before "=" holds only 4 bits; wg
+	# refuses any other, and with it the whole configuration.
+	[ "${#1}" -eq 44 ] || return 1
+	case "$1" in
+		*[!A-Za-z0-9+/]*=|*[!A-Za-z0-9+/=]*) return 1 ;;
+		*[AEIMQUYcgkosw048]=) return 0 ;;
+	esac
+	return 1
+}
+
+wg_peer_numbers() {
+	# the <n> of all WG_PEER<n>_* settings, in ascending order
+	[ -f "$HSOS_CONF" ] || return 0
+	sed -n 's/^[[:space:]]*WG_PEER\([0-9][0-9]*\)_[A-Z_]*=.*/\1/p' "$HSOS_CONF" | sort -n | uniq
+}
+
+wg_all_allowed_ips() {
+	# the peers' prefixes of both modes, on one line
+	local n list
+	list="$(conf_get WG_PEER_ALLOWED_IPS)"
+	for n in $(wg_peer_numbers); do
+		list="$list $(conf_get "WG_PEER${n}_ALLOWED_IPS")"
+	done
+	# shellcheck disable=SC2086
+	echo $list
+}
+
+wg_keys() {
+	# Create or read this box's key pair in $dir. Sets priv.
+	mkdir -p "$dir"
+	chmod 0700 "$dir"
+	if [ ! -s "$dir/private.key" ]; then
+		(umask 077; wg genkey > "$dir/private.key") || { rm -f "$dir/private.key"; wg_fail "key generation failed"; return 1; }
+		msg notice "WireGuard: generated $dir/private.key"
+	fi
+	chmod 0600 "$dir/private.key"
+	priv="$(cat "$dir/private.key")"
+	wg pubkey < "$dir/private.key" > "$dir/public.key" 2>/dev/null \
+		|| { wg_fail "$dir/private.key is not a valid WireGuard key"; return 1; }
+}
+
+wg_uci_interface() {
+	# wg_uci_interface <private key> <addresses>: wg0 without peers
+	local c
+	uci -q delete network.wg0
+	while uci -q delete network.@wireguard_wg0[0]; do :; done
+	uci set network.wg0=interface
+	uci set network.wg0.proto='wireguard'
+	uci set network.wg0.private_key="$1"
+	for c in $2; do uci add_list network.wg0.addresses="$c"; done
+}
+
+wg_uci_peer() {
+	# wg_uci_peer <description> <public key> <allowed IPs> <preshared key or "">
+	local c
+	uci add network wireguard_wg0 >/dev/null
+	uci set network.@wireguard_wg0[-1].description="$1"
+	uci set network.@wireguard_wg0[-1].public_key="$2"
+	[ -n "$4" ] && uci set network.@wireguard_wg0[-1].preshared_key="$4"
+	for c in $3; do uci add_list network.@wireguard_wg0[-1].allowed_ips="$c"; done
+	uci set network.@wireguard_wg0[-1].route_allowed_ips='1'
+}
+
+apply_wireguard() {
+	# Optional WireGuard tunnel, in one of two modes (WG_MODE):
+	#   client (default)  connects out to one peer (e.g. a log collector). No
+	#                     port is opened in the uplink firewall.
+	#   server            waits for connections from any number of peers on
+	#                     WG_LISTEN_PORT/udp, which is opened on the uplink.
+	# In both modes the tunnel's firewall zone drops all new inbound
+	# connections except SSH from WG_SSH_ALLOW_FROM, and nothing is forwarded:
+	# peers reach this box, not each other or the network behind it.
+	#   WG_ADDRESS="10.99.0.2/32"                  this box's tunnel address(es)
+	#   WG_SSH_ALLOW_FROM="10.99.0.1/32"           tunnel sources allowed to SSH, only
+	#                                              with SSH_ENABLE=1 ("any" = every
+	#                                              tunnel source; default: none)
+	# client: see wg_client, server: see wg_server
+	# $1: 1 if SSH_ENABLE=1. Returns 1 if the tunnel is not configured.
+	# Keys: /data/wireguard/private.key (generated if missing) and public.key.
+	local ssh_on="$1" mode addr ssh dir="$DATA/wireguard" priv="" c sshinfo="" info=""
+	mode="$(conf_get WG_MODE)"
+	addr="$(conf_get WG_ADDRESS)"
+	ssh="$(conf_get WG_SSH_ALLOW_FROM)"
+	case "${mode:=client}" in
+		client|server) ;;
+		*) wg_fail "WG_MODE '$mode' must be client or server"; return 1 ;;
+	esac
+	valid_cidr_list "$addr" || { wg_fail "WG_ADDRESS '$addr' must be one or more prefixes like 10.99.0.2/32"; return 1; }
+	command -v wg >/dev/null || { wg_fail "wg tool missing from the image"; return 1; }
+
+	"wg_$mode" || { uci -q revert network; return 1; }     # sets info
+	uci commit network
+	# the private key is in there; only root may read it
+	chmod 0600 /etc/config/network
+
+	uci -q delete firewall.wg
+	uci set firewall.wg=zone
+	uci set firewall.wg.name='wg'
+	uci add_list firewall.wg.network='wg0'
+	uci set firewall.wg.input='DROP'
+	uci set firewall.wg.output='ACCEPT'
+	uci set firewall.wg.forward='DROP'
+
+	# SSH over the tunnel: only from WG_SSH_ALLOW_FROM. WireGuard itself only
+	# accepts sources inside a peer's allowed IPs from that peer.
+	if [ -n "$ssh" ] && [ "$ssh_on" != 1 ]; then
+		msg notice "WG_SSH_ALLOW_FROM is set, but SSH_ENABLE is not 1 - ignored"
+	elif [ -n "$ssh" ]; then
+		if [ "$ssh" != any ] && ! valid_src_list "$ssh"; then
+			msg err "WireGuard: invalid WG_SSH_ALLOW_FROM '$ssh' - no SSH over the tunnel"
+		else
+			uci set firewall.ssh_wg=rule
+			uci set firewall.ssh_wg.name='Allow-SSH-WireGuard'
+			uci set firewall.ssh_wg.src='wg'
+			uci set firewall.ssh_wg.proto='tcp'
+			uci set firewall.ssh_wg.dest_port='22'
+			[ "$ssh" != any ] && for c in $ssh; do uci add_list firewall.ssh_wg.src_ip="$c"; done
+			uci set firewall.ssh_wg.target='ACCEPT'
+			sshinfo=", SSH from $ssh"
+		fi
+	fi
+	uci commit firewall
+
+	echo "configured: $info$sshinfo, public key $(cat "$dir/public.key")" > "$STATE_DIR/wireguard"
+	msg notice "WireGuard: $info$sshinfo, this box's public key: $(cat "$dir/public.key")"
+	return 0
+}
+
+wg_client() {
+	# WG_MODE=client, called by apply_wireguard (uses its addr, dir, priv, info)
+	#   WG_PEER_PUBLIC_KEY="base64="               the peer's public key
+	#   WG_PEER_ENDPOINT="host:port"               host, host:port or [v6]:port (port 51820)
+	#   WG_PEER_ALLOWED_IPS="10.99.0.1/32"         addresses reached through the tunnel
+	#   WG_KEEPALIVE="25"                          seconds, 0 = off (default 25)
+	# Optional: /data/wireguard/preshared.key
+	local pub endpoint allowed keepalive host port psk=""
+	pub="$(conf_get WG_PEER_PUBLIC_KEY)"
+	endpoint="$(conf_get WG_PEER_ENDPOINT)"
+	allowed="$(conf_get WG_PEER_ALLOWED_IPS)"
+	keepalive="$(conf_get WG_KEEPALIVE)"
+
+	valid_wg_key "$pub" || { wg_fail "WG_PEER_PUBLIC_KEY is not a WireGuard key (44 characters, ending in =)"; return 1; }
+	case "$endpoint" in
+		"") wg_fail "WG_PEER_ENDPOINT is missing"; return 1 ;;
+		\[*\]:*) host="${endpoint%%]*}"; host="${host#[}"; port="${endpoint##*]:}" ;;
+		\[*\]) host="${endpoint#[}"; host="${host%]}"; port=51820 ;;
+		*:*:*) host="$endpoint"; port=51820 ;;    # bare IPv6 address
+		*:*) host="${endpoint%:*}"; port="${endpoint##*:}" ;;
+		*) host="$endpoint"; port=51820 ;;
+	esac
+	case "$host" in
+		""|-*|*[!0-9A-Za-z.:-]*) wg_fail "invalid host in WG_PEER_ENDPOINT '$endpoint'"; return 1 ;;
+	esac
+	valid_port "$port" || { wg_fail "invalid port in WG_PEER_ENDPOINT '$endpoint'"; return 1; }
+	valid_cidr_list "$allowed" \
+		|| { wg_fail "WG_PEER_ALLOWED_IPS '$allowed' must be prefixes like 10.99.0.1/32 (no /0: this is not a router)"; return 1; }
+	case "${keepalive:-25}" in
+		*[!0-9]*) wg_fail "WG_KEEPALIVE '$keepalive' must be a number of seconds"; return 1 ;;
+	esac
+	[ -n "$(wg_peer_numbers)" ] && msg notice "WireGuard: the WG_PEER<number>_* settings are for WG_MODE=server - ignored"
+
+	wg_keys || return 1
+	[ -s "$dir/preshared.key" ] && psk="$(cat "$dir/preshared.key")"
+
+	wg_uci_interface "$priv" "$addr"
+	wg_uci_peer 'headscale-os peer' "$pub" "$allowed" "$psk"
+	uci set network.@wireguard_wg0[-1].endpoint_host="$host"
+	uci set network.@wireguard_wg0[-1].endpoint_port="$port"
+	[ "${keepalive:-25}" -gt 0 ] && uci set network.@wireguard_wg0[-1].persistent_keepalive="${keepalive:-25}"
+
+	case "$host" in *:*) host="[$host]" ;; esac
+	info="peer $host:$port"
+}
+
+wg_server() {
+	# WG_MODE=server, called by apply_wireguard (uses its addr, dir, priv, info)
+	#   WG_LISTEN_PORT="51820"                     UDP port, opened on the uplink
+	#   WG_PEER1_PUBLIC_KEY="base64="              one pair per peer, any number <n>
+	#   WG_PEER1_ALLOWED_IPS="10.99.0.2/32"        the peer's tunnel address(es)
+	# Optional: /data/wireguard/preshared<n>.key for peer <n>
+	# An invalid peer is left out, so that a typo doesn't lock out the others.
+	local port n pub allowed psk own why a c count=0 skipped="" keys=" " ips=" "
+	port="$(conf_get WG_LISTEN_PORT)"
+	port="${port:-51820}"
+	valid_port "$port" || { wg_fail "WG_LISTEN_PORT '$port' must be a port number (1-65535)"; return 1; }
+	case "$port" in
+		68|546|3478) wg_fail "WG_LISTEN_PORT $port is used by DHCP or headscale's STUN server"; return 1 ;;
+	esac
+	[ -n "$(conf_get WG_PEER_PUBLIC_KEY)$(conf_get WG_PEER_ENDPOINT)" ] \
+		&& msg notice "WireGuard: WG_PEER_PUBLIC_KEY, WG_PEER_ENDPOINT, WG_PEER_ALLOWED_IPS are for WG_MODE=client - ignored"
+
+	wg_keys || return 1
+	own="$(cat "$dir/public.key")"
+	wg_uci_interface "$priv" "$addr"
+	uci set network.wg0.listen_port="$port"
+
+	for n in $(wg_peer_numbers); do
+		pub="$(conf_get "WG_PEER${n}_PUBLIC_KEY")"
+		allowed="$(conf_get "WG_PEER${n}_ALLOWED_IPS")"
+		[ -n "$pub$allowed" ] || continue
+		psk="" why=""
+		[ -s "$dir/preshared$n.key" ] && psk="$(cat "$dir/preshared$n.key")"
+		if ! valid_wg_key "$pub"; then
+			why="WG_PEER${n}_PUBLIC_KEY is not a WireGuard key (44 characters, ending in =)"
+		elif [ "$pub" = "$own" ]; then
+			why="WG_PEER${n}_PUBLIC_KEY is this box's own key"
+		elif ! valid_cidr_list "$allowed"; then
+			why="WG_PEER${n}_ALLOWED_IPS '$allowed' must be prefixes like 10.99.0.2/32 (no /0: this is not a router)"
+		elif [ -n "$psk" ] && ! valid_wg_key "$psk"; then
+			why="$dir/preshared$n.key is not a WireGuard key"
+		else
+			case "$keys" in *" $pub "*) why="WG_PEER${n}_PUBLIC_KEY is already used by another peer" ;; esac
+			for c in $allowed; do
+				# WireGuard would silently take it away from the other peer
+				case "$ips" in *" $c "*) why="$c in WG_PEER${n}_ALLOWED_IPS already belongs to another peer" ;; esac
+				for a in $addr; do
+					case "$c" in "${a%/*}/32"|"${a%/*}/128") why="$c in WG_PEER${n}_ALLOWED_IPS is this box's own address (WG_ADDRESS)" ;; esac
+				done
+			done
+		fi
+		if [ -n "$why" ]; then
+			msg err "WireGuard: $why - peer $n ignored"
+			skipped="$skipped $n"
+			continue
+		fi
+		keys="$keys$pub "
+		for c in $allowed; do ips="$ips$c "; done
+		wg_uci_peer "headscale-os peer $n" "$pub" "$allowed" "$psk"
+		count=$((count + 1))
+	done
+	if [ "$count" = 0 ]; then
+		if [ -n "$skipped" ]; then
+			wg_fail "WG_MODE=server, but no peer is valid: $why"
+		else
+			wg_fail "WG_MODE=server needs WG_PEER1_PUBLIC_KEY and WG_PEER1_ALLOWED_IPS"
+		fi
+		return 1
+	fi
+
+	uci set firewall.wg_in=rule
+	uci set firewall.wg_in.name='Allow-WireGuard'
+	uci set firewall.wg_in.src='wan'
+	uci set firewall.wg_in.proto='udp'
+	uci set firewall.wg_in.dest_port="$port"
+	uci set firewall.wg_in.target='ACCEPT'
+
+	info="server on udp port $port, $count peer(s)${skipped:+ (ignored, see log:$skipped)}"
+}
+
+apply_remote_log() {
+	# apply_remote_log <ip> <port> <proto>: only the log_* options of
+	# /etc/config/system are set; everything else in that file is left alone.
+	local ip="$1" port="$2" proto="$3"
+	[ -n "$ip$port$proto" ] || return 0
+	if [ -z "$ip" ]; then
+		msg warn "LOG_PORT/LOG_PROTO set without LOG_IP - remote syslog not configured"
+		return 0
+	fi
+	case "$ip" in
+		*[!0-9A-Za-z.:-]*|-*)
+			msg err "invalid LOG_IP '$ip' - remote syslog not configured"; return 0 ;;
+	esac
+	case "$port" in
+		"") port=514 ;;
+		*[!0-9]*) msg err "invalid LOG_PORT '$port' - remote syslog not configured"; return 0 ;;
+	esac
+	if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+		msg err "invalid LOG_PORT '$port' - remote syslog not configured"; return 0
+	fi
+	case "$proto" in
+		"") proto=udp ;;
+		udp|tcp) ;;
+		*) msg err "invalid LOG_PROTO '$proto' (udp or tcp) - remote syslog not configured"; return 0 ;;
+	esac
+	uci set system.@system[0].log_ip="$ip"
+	uci set system.@system[0].log_port="$port"
+	uci set system.@system[0].log_proto="$proto"
+	uci set system.@system[0].log_remote='1'
+	uci commit system
+	msg notice "remote syslog: $proto to $ip port $port (unencrypted)"
+}
+
+ddns_off() { echo "$1" > "$STATE_DIR/ddns"; }
+
+apply_ddns() {
+	# Dynamic DNS with OpenWrt's ddns-scripts: one service section per address
+	# family, "ipv4" and "ipv6", in a generated /etc/config/ddns.
+	#   DDNS_ENABLE="1"            on (default off)
+	#   DDNS_PROVIDER="desec.io"   a service in /usr/share/ddns/default, or
+	#   DDNS_URL, DDNS_URL_IPV6    update URLs of any other provider
+	#   DDNS_HOSTNAME              the name to update
+	#   DDNS_DOMAIN, DDNS_USERNAME (default: DDNS_HOSTNAME), DDNS_PASSWORD,
+	#   DDNS_PARAM_ENC, DDNS_PARAM_OPT   as the provider needs them
+	#   DDNS_FAMILY="both"         both, 4 or 6
+	#   DDNS_IP_SOURCE_IPV4, DDNS_IP_SOURCE_IPV6   where the address comes from:
+	#                              interface (default, the uplink's own), web or dnscopy
+	#   DDNS_IP_URL_IPV4, DDNS_IP_URL_IPV6   the web service for "web"
+	#                              (default https://checkipv4/6.dedyn.io/)
+	#   DDNS_IP_HOSTNAME_IPV4, DDNS_IP_HOSTNAME_IPV6   the name for "dnscopy",
+	#                              whose A / AAAA record is copied
+	#   DDNS_IP_DNS_SERVER_IPV4, DDNS_IP_DNS_SERVER_IPV6   the DNS server asked for
+	#                              it (default: the Pi's own), e.g. the name's
+	#                              authoritative server: no cache delay
+	# Without DDNS_ENABLE, uci/ddns from the settings folder is used as it is.
+	local host prov url4 url6 fam f s v n src srv args info user json="" list=""
+	local ipsrc4="" ipsrc6="" ipinfo4="" ipinfo6="" webinfo=""
+	rm -f "$STATE_DIR/ddns"
+	if ! switch_on DDNS_ENABLE; then
+		if [ -f "$HSOS_USER/uci/ddns" ]; then
+			chmod 0600 /etc/config/ddns
+			ddns_off "configured by uci/ddns"
+			return 0
+		fi
+		: > /etc/config/ddns     # the package's example sections
+		[ -n "$(conf_get DDNS_HOSTNAME)" ] && msg notice "DDNS_* settings are set, but DDNS_ENABLE is not 1 - dynamic DNS off"
+		return 0
+	fi
+	: > /etc/config/ddns
+	chmod 0600 /etc/config/ddns
+	# root only: the updater's log masks the password, but not one with ' or \
+	mkdir -p /var/log/ddns /var/run/ddns
+	chmod 0700 /var/log/ddns /var/run/ddns
+
+	host="$(conf_get DDNS_HOSTNAME)"
+	prov="$(conf_get DDNS_PROVIDER)"
+	url4="$(conf_get DDNS_URL)"
+	url6="$(conf_get DDNS_URL_IPV6)"
+	fam="$(conf_get DDNS_FAMILY)"
+	case "$host" in
+		""|-*|*[!0-9A-Za-z.-]*)
+			msg err "DDNS_HOSTNAME '$host' is missing or invalid - dynamic DNS off"
+			ddns_off "off: DDNS_HOSTNAME is missing or invalid"; return 0 ;;
+	esac
+	# ddns-scripts drops backslashes when it encodes them: the login would fail
+	case "$(conf_get DDNS_USERNAME)$(conf_get DDNS_PASSWORD)" in
+		*\\*)
+			msg err "DDNS_USERNAME/DDNS_PASSWORD can't contain a backslash - dynamic DNS off"
+			ddns_off "off: DDNS_USERNAME or DDNS_PASSWORD contains a backslash"; return 0 ;;
+	esac
+	case "${fam:=both}" in
+		both|4|6) ;;
+		*) msg err "DDNS_FAMILY '$fam' must be both, 4 or 6 - using both"; fam=both ;;
+	esac
+	if [ -n "$url4$url6" ]; then
+		[ -n "$prov" ] && msg notice "DDNS_URL is set - DDNS_PROVIDER is ignored"
+		prov="own URL"
+		for v in "$url4" "$url6"; do
+			[ -n "$v" ] || continue
+			# the updater passes the URL through a shell: no quotes, spaces, $ or \
+			if ! echo "$v" | grep -qxE 'https?://[][0-9A-Za-z:/?&=%._~+,;@!*-]+'; then
+				msg err "DDNS_URL/DDNS_URL_IPV6 is invalid (http:// or https://, special characters as %XX) - dynamic DNS off"
+				ddns_off "off: DDNS_URL or DDNS_URL_IPV6 is invalid"; return 0
+			fi
+			case "$v" in http://*) msg warn "DDNS_URL uses http:// - the password is sent unencrypted" ;; esac
+		done
+	else
+		case "$prov" in ""|.*|*[!0-9A-Za-z._-]*) ;; *) json="/usr/share/ddns/default/$prov.json" ;; esac
+		if [ ! -f "$json" ]; then
+			msg err "DDNS_PROVIDER '$prov' is unknown (see the list in README.md, or set DDNS_URL) - dynamic DNS off"
+			ddns_off "off: DDNS_PROVIDER is missing or unknown"; return 0
+		fi
+		url4="$(jsonfilter -i "$json" -e '@.ipv4.url')"
+		url6="$(jsonfilter -i "$json" -e '@.ipv6.url')"
+	fi
+	[ "$(conf_get NET_IPV6)" = off ] && url6=""
+
+	# where the address to publish comes from: the uplink (default), a web service
+	# or another name in the DNS
+	for f in 4 6; do
+		[ "$fam" = both ] || [ "$fam" = "$f" ] || continue
+		if [ "$f" = 4 ]; then n=_IPV4; else n=_IPV6; fi
+		src="$(conf_get "DDNS_IP_SOURCE$n")"
+		case "${src:=interface}" in
+			interface|web|dnscopy) ;;
+			*) msg err "DDNS_IP_SOURCE$n '$src' must be interface, web or dnscopy - using interface"; src=interface ;;
+		esac
+		[ "$src" != web ] && [ -n "$(conf_get "DDNS_IP_URL$n")" ] \
+			&& msg notice "DDNS_IP_URL$n is set, but DDNS_IP_SOURCE$n is not web - ignored"
+		for v in HOSTNAME DNS_SERVER; do
+			[ "$src" != dnscopy ] && [ -n "$(conf_get "DDNS_IP_$v$n")" ] \
+				&& msg notice "DDNS_IP_$v$n is set, but DDNS_IP_SOURCE$n is not dnscopy - ignored"
+		done
+		case "$src" in
+		web)
+			v="$(conf_get "DDNS_IP_URL$n")"
+			v="${v:-https://checkipv$f.dedyn.io/}"
+			# passed to the updater's shell in single quotes: no quotes, spaces, $ or \
+			if ! echo "$v" | grep -qxE 'https?://[][0-9A-Za-z:/?&=%._~+,;@!*-]+'; then
+				msg err "DDNS_IP_URL$n is invalid (http:// or https://, special characters as %XX) - dynamic DNS off"
+				ddns_off "off: DDNS_IP_URL$n is invalid"; return 0
+			fi
+			case "$v" in http://*) msg warn "DDNS_IP_URL$n uses http:// - the answer can be forged on the way" ;; esac
+			args="web '$v'" info="from $v"
+			;;
+		dnscopy)
+			v="$(conf_get "DDNS_IP_HOSTNAME$n")"
+			case "$v" in
+				""|-*|*[!0-9A-Za-z.-]*)
+					msg err "DDNS_IP_HOSTNAME$n '$v' is missing or invalid - dynamic DNS off"
+					ddns_off "off: DDNS_IP_HOSTNAME$n is missing or invalid"; return 0 ;;
+			esac
+			# its own name would only ever copy the address already published
+			if [ "$(echo "${v%.}" | tr A-Z a-z)" = "$(echo "$host" | tr A-Z a-z)" ]; then
+				msg err "DDNS_IP_HOSTNAME$n is DDNS_HOSTNAME itself - dynamic DNS off"
+				ddns_off "off: DDNS_IP_HOSTNAME$n is DDNS_HOSTNAME itself"; return 0
+			fi
+			[ "$f" = 6 ] && msg warn "DDNS_IP_SOURCE_IPV6=dnscopy: every IPv6 device has its own address - is $v really the Pi's?"
+			args="dnscopy '$v'" info="copied from $v"
+			srv="$(conf_get "DDNS_IP_DNS_SERVER$n")"
+			if [ -n "$srv" ]; then
+				# an address or a name; passed to nslookup
+				case "$srv" in
+					-*|*[!0-9A-Za-z.:-]*)
+						msg err "DDNS_IP_DNS_SERVER$n '$srv' is invalid (an address or a name) - dynamic DNS off"
+						ddns_off "off: DDNS_IP_DNS_SERVER$n is invalid"; return 0 ;;
+				esac
+				args="$args '$srv'" info="$info (DNS server $srv)"
+			fi
+			;;
+		*) continue ;;
+		esac
+		if [ "$f" = 4 ]; then ipsrc4="$args" ipinfo4="$info"; else ipsrc6="$args" ipinfo6="$info"; fi
+	done
+
+	uci set ddns.global=ddns
+	uci set ddns.global.upd_privateip='0'
+	user="$(conf_get DDNS_USERNAME)"
+	for f in 4 6; do
+		[ "$fam" = both ] || [ "$fam" = "$f" ] || continue
+		if [ "$f" = 4 ]; then v="$url4"; else v="$url6"; fi
+		if [ -z "$v" ]; then
+			[ "$fam" = both ] || msg err "DDNS_FAMILY=$fam, but there is no IPv$f update for $prov"
+			continue
+		fi
+		case "$v" in
+			*"[PASSWORD]"*) [ -n "$(conf_get DDNS_PASSWORD)" ] || {
+				msg err "DDNS_PASSWORD is missing - dynamic DNS off"
+				: > /etc/config/ddns
+				ddns_off "off: DDNS_PASSWORD is missing"; return 0; } ;;
+		esac
+		s="ddns.ipv$f"
+		uci set "$s=service"
+		uci set "$s.enabled=1"
+		if [ -n "$json" ]; then
+			uci set "$s.service_name=$prov"
+			uci set "$s.use_https=1"     # also for services listed with http://
+		else
+			uci set "$s.update_url=$v"
+		fi
+		uci set "$s.lookup_host=$host"
+		v="$(conf_get DDNS_DOMAIN)"; uci set "$s.domain=${v:-$host}"
+		uci set "$s.username=${user:-$host}"
+		v="$(conf_get DDNS_PASSWORD)"; [ -n "$v" ] && uci set "$s.password=$v"
+		v="$(conf_get DDNS_PARAM_ENC)"; [ -n "$v" ] && uci set "$s.param_enc=$v"
+		v="$(conf_get DDNS_PARAM_OPT)"; [ -n "$v" ] && uci set "$s.param_opt=$v"
+		if [ "$f" = 6 ]; then
+			uci set "$s.use_ipv6=1"
+			uci set "$s.interface=wan6"
+		else
+			uci set "$s.interface=wan"
+		fi
+		# public addresses only; $$ is expanded by the updater (its PID)
+		if [ "$f" = 4 ]; then v="$ipsrc4" info="$ipinfo4"; else v="$ipsrc6" info="$ipinfo6"; fi
+		uci set "$s.ip_source=script"
+		uci set "$s.ip_script=/usr/libexec/headscale-os/ddns-ip $f \$\$${v:+ }$v"
+		[ -n "$info" ] && webinfo="$webinfo, IPv$f address $info"
+		list="$list IPv$f"
+	done
+	uci commit ddns
+	if [ -z "$list" ]; then
+		ddns_off "off: no update possible for DDNS_FAMILY=$fam with $prov"
+		return 0
+	fi
+	echo "$host via $prov$webinfo" > "$STATE_DIR/ddns"
+	msg notice "dynamic DNS:$list of $host via $prov$webinfo"
+}
+
+apply_console_login() {
+	# headscale-os's login.sh ignores ttylogin, but keep OpenWrt's setting fixed
+	# ('1'), also when a uci/system override omits it, so that
+	# OpenWrt's own login path never changes behaviour behind our back.
+	uci set system.@system[0].ttylogin='1'
+	uci commit system
+}
+
+apply_config_overrides() {
+	# Expert mode: whole UCI files in the settings folder's uci/ replace the
+	# defaults. UCI file names have no extension (README.txt is skipped).
+	local f n
+	for f in "$HSOS_USER"/uci/*; do
+		hsos_is_uci_file "$f" || continue
+		n="${f##*/}"
+		hsos_normalize "$f" "/etc/config/$n"
+		msg notice "applied UCI override /etc/config/$n (from uci/$n)"
+	done
+}
+
+apply_duid() {
+	# The DHCP client ID. OpenWrt generates a random one on the first boot, which
+	# here is every boot (/etc is in RAM): the router would see a new device and
+	# could hand out another address each time. Keep the first one in /data/duid.
+	# An ID set in uci/network in the settings folder wins.
+	local id f="$DATA/duid"
+	if [ -f "$HSOS_USER/uci/network" ] && [ -n "$(uci -q get network.globals.dhcp_default_duid)" ]; then
+		return 0
+	fi
+	id="$(cat "$f" 2>/dev/null)"
+	if ! echo "$id" | grep -qxE '0004[0-9a-f]{32}'; then
+		id="0004$(sed 's/-//g' /proc/sys/kernel/random/uuid)"
+		echo "$id" > "$f.tmp" && sync && mv -f "$f.tmp" "$f" || msg err "cannot write $f - the DHCP address may change at the next boot"
+	fi
+	uci set network.globals=globals
+	uci set "network.globals.dhcp_default_duid=$id"
+	uci commit network
+}
+
+apply_headscale_files() {
+	# config.yaml (and policy.hujson) on FAT are authoritative: copied to
+	# /data/headscale at every boot, where the jailed headscale reads them.
+	mkdir -p "$DATA/headscale" "$DATA/headscale/acme"
+	if ! from_fat config.yaml "$DATA/headscale/config.yaml" 0640; then
+		cp /etc/headscale/config.template.yaml "$DATA/headscale/config.yaml"
+		msg warn "headscale-os/config.yaml missing - using the template (headscale will not start until it is edited)"
+	fi
+	# A policy.hujson in the settings folder: imported into the database on the
+	# first start (headscale init script) or, in file mode, used as the policy.
+	rm -f "$HEADSCALE_OS_POLICY_FILE"
+	from_fat policy.hujson "$HEADSCALE_OS_POLICY_FILE" 0640
+	if [ "$(headscale_os_policy_mode "$DATA/headscale/config.yaml")" = file ] && [ ! -f "$HEADSCALE_OS_POLICY_FILE" ]; then
+		cp "$HEADSCALE_OS_POLICY_TEMPLATE" "$HEADSCALE_OS_POLICY_FILE"
+		msg notice "policy.mode is file, but headscale-os/policy.hujson is missing - using the default policy (allow all)"
+	fi
+	chown -R "$HS_UID:$HS_GID" "$DATA/headscale"
+	chmod 0750 "$DATA/headscale"
+	# headscale CLI looks for /etc/headscale/config.yaml by default
+	ln -sf "$DATA/headscale/config.yaml" /etc/headscale/config.yaml
+}
+
+start() {
+	mkdir -p "$STATE_DIR"
+	rm -f "$STATE_DIR/data-ok"
+	apply_console_login
+
+	[ -f "$STATE_DIR/storage-ok" ] || { msg crit "storage not ready ($(cat "$STATUS_FILE" 2>/dev/null)) - settings not applied"; apply_netdev; return 1; }
+
+	rm -f "$HSOS_CONF"
+	if ! from_fat headscale-os.conf "$HSOS_CONF" 0600; then
+		msg notice "headscale-os/headscale-os.conf missing - defaults apply"
+	elif ! (set -e; . "$HSOS_CONF") >/dev/null 2>"$STATE_DIR/conf.err"; then
+		msg err "headscale-os/headscale-os.conf has a syntax error: $(head -n 1 "$STATE_DIR/conf.err")"
+	fi
+
+	apply_config_overrides
+	apply_duid
+	apply_console_login
+	apply_headscale_files
+	apply_ssh
+	apply_conf
+	# system (START=10) and log (START=12) ran before the settings were read:
+	# apply hostname/timezone/NTP and log settings from the overrides and LOG_*.
+	/etc/init.d/system reload
+	/etc/init.d/log reload
+
+	touch "$STATE_DIR/data-ok"
+}
+
+stop() {
+	return 0
+}

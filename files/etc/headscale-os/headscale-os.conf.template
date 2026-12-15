@@ -1,0 +1,172 @@
+# headscale-os-pi settings (headscale-os/headscale-os.conf on the SD card's
+# "HEADSCALE" drive), read once at boot: reboot after editing.
+# Shell syntax: NAME="value", no spaces around "=". Any text editor works
+# (Windows line endings are fine).
+#
+# Every setting below is commented out and shows its default or an example.
+# Remove the leading "# " to use one. SSH, dynamic DNS, remote syslog and the
+# WireGuard tunnel stay OFF unless their *_ENABLE switch is "1"; their other settings
+# are ignored while the switch is off. Invalid values are reported on the
+# console and in the log (logread).
+#
+# This file comes from /etc/headscale-os/headscale-os.conf.template. The
+# template in the running image always lists its current settings.
+# Full documentation: README.md, section "Settings".
+
+# --- SSH (tcp/22) ------------------------------------------------------------
+# Key-only login as root with the keys in authorized_keys (next to this file).
+# New connections are rate limited per source.
+# SSH_ENABLE="0"
+# Sources allowed on the uplink: addresses or prefixes, separated by spaces,
+# "any" (the default, also when unset) or "none" (uplink closed).
+# SSH_ALLOW_FROM="192.0.2.10/32 2001:db8::/48"
+# Sources whose logins only a bot makes (user names that don't exist, failed
+# logins as root) are blocked on the uplink for this long: a number with s, m,
+# h or d, or "0" for no bans. Your own uplink subnet is never blocked, headscale
+# stays reachable for blocked sources, and a reboot lifts all bans.
+# SSH_BAN_TIME="24h"
+
+# --- Uplink network ----------------------------------------------------------
+# Wired only (WiFi is not used). Raspberry Pi Zero 2 W: a USB Ethernet adapter.
+# Default: the first wired device ("auto": eth*, en*, usb*; a USB adapter that
+# is plugged in later or replaced is picked up), DHCPv4 + DHCPv6 (SLAAC).
+# NET_DEVICE="auto"
+# Static addresses. IPv4 and IPv6 are independent: an unset NET_IPV4 or
+# NET_IPV6 keeps that family on DHCP. Addresses with prefix length; IPv4:
+# one address, IPv6: one or more, separated by spaces (e.g. GUA and ULA).
+# A static IPv6 address replaces DHCPv6 and SLAAC on the uplink.
+# NET_IPV4="192.0.2.10/24"
+# NET_IPV4_GATEWAY="192.0.2.1"
+# NET_IPV6="2001:db8::10/64 fd12:3456:789a::10/64"
+# Or "off": no IPv6 on the uplink at all (not even link-local). The tailnet's
+# own IPv6 addresses still work. Remove any AAAA record for the server name.
+# NET_IPV6="off"
+# NET_IPV6_GATEWAY="fe80::1"
+# Automatic IPv6 (only while NET_IPV6 is unset). No prefix delegation is
+# requested: the box is not a router. An address assigned by DHCPv6 is the
+# only one used; without one, or with NET_IPV6_IFACEID, SLAAC is used.
+# Interface ID for SLAAC addresses: prefix from the router + this suffix,
+# e.g. 2001:db8:1:2::253. Default: derived from the MAC address (EUI-64).
+# NET_IPV6_IFACEID="::253"
+# Request an address via DHCPv6: try (default), force or none (SLAAC only).
+# NET_IPV6_REQADDRESS="try"
+# Use DNS servers from DHCPv6 / router advertisements (NET_DNS replaces them).
+# NET_IPV6_PEERDNS="1"
+# DNS servers (IPv4 and/or IPv6), replacing those from DHCP. Needed when both
+# families are static. Example: Quad9 (malware blocking, DNSSEC validation).
+# NET_DNS="9.9.9.9 149.112.112.112 2620:fe::fe 2620:fe::9"
+
+# --- Dynamic DNS -------------------------------------------------------------
+# Enters the Pi's public addresses in the DNS and keeps them up to date, with
+# OpenWrt's ddns-scripts. Private addresses are never published: behind a
+# router with NAT, set DDNS_IP_SOURCE_IPV4="web" or "dnscopy" (below).
+# DDNS_ENABLE="0"
+# The name to update, the same as in config.yaml (server_url).
+# DDNS_HOSTNAME="headscale.example.com"
+# The provider, by its name in ddns-scripts (list: README.md, "Dynamic DNS"),
+# e.g. desec.io, duckdns.org, dynv6.com, cloudflare.com-v4, hetzner.cloud.
+# DDNS_PROVIDER="desec.io"
+# Login. DDNS_USERNAME defaults to DDNS_HOSTNAME (right for desec.io).
+# Password or token: use one that can only change this name, if possible.
+# Put it in single quotes if it contains $, " or `. No backslashes.
+# DDNS_USERNAME="headscale.example.com"
+# DDNS_PASSWORD='secret'
+# Any other provider: its update URLs instead of DDNS_PROVIDER. Replaced in
+# them: [IP] [DOMAIN] [USERNAME] [PASSWORD] [PARAMENC] [PARAMOPT].
+# DDNS_URL="https://dyn.example.com/update?host=[DOMAIN]&key=[PASSWORD]&ip=[IP]"
+# DDNS_URL_IPV6="https://dyn.example.com/update?host=[DOMAIN]&key=[PASSWORD]&ip6=[IP]"
+# Addresses to publish: both (default, what the provider supports), 4 or 6.
+# DDNS_FAMILY="both"
+# Where the address to publish comes from, per family: "interface" (default,
+# the Pi's own address on the uplink), "web" (a web service reports the
+# address the Pi reaches the internet with) or "dnscopy" (the address of
+# another name, e.g. one the router already keeps up to date). "web" and
+# "dnscopy" are for IPv4 behind a router with NAT. IPv6 normally needs no NAT,
+# and every device has its own IPv6 address: leave DDNS_IP_SOURCE_IPV6 as it is.
+# DDNS_IP_SOURCE_IPV4="interface"
+# DDNS_IP_SOURCE_IPV6="interface"
+# The web services for "web" (the defaults, from deSEC). Any service that
+# answers with the address works, e.g. https://ipv4.icanhazip.com/; https://
+# is better, because an answer over http:// can be forged on the way.
+# DDNS_IP_URL_IPV4="https://checkipv4.dedyn.io/"
+# DDNS_IP_URL_IPV6="https://checkipv6.dedyn.io/"
+# The name for "dnscopy": its A (IPv4) or AAAA (IPv6) record is published.
+# DDNS_IP_HOSTNAME_IPV4="myrouter.example.net"
+# DDNS_IP_HOSTNAME_IPV6=""
+# The DNS server asked for that name (default: the Pi's own). The name's own
+# (authoritative) server answers without cache delay: a new address is seen
+# at the next check (every 10 minutes) instead of after its TTL.
+# DDNS_IP_DNS_SERVER_IPV4="ns1.example.net"
+# DDNS_IP_DNS_SERVER_IPV6=""
+# Only for providers that need them, e.g. the zone for Cloudflare:
+# DDNS_DOMAIN="headscale@example.com"
+# DDNS_PARAM_ENC=""
+# DDNS_PARAM_OPT=""
+
+# --- Time (the Pi has no clock that keeps running without power) ------------
+# headscale starts once NTP has set the clock, or after TIME_WAIT seconds
+# anyway (default 600; "0" = don't wait, "forever" = only with NTP).
+# TIME_WAIT="600"
+# Time servers (default: OpenWrt's pool servers).
+# NTP_SERVERS="0.pool.ntp.org 1.pool.ntp.org"
+
+# --- Memory --------------------------------------------------------------------
+# Soft memory limit for headscale (Go GOMEMLIMIT): "auto" (default, 35 % of
+# the RAM), "off", or MiB, e.g. "200".
+# HS_MEMLIMIT="auto"
+
+# --- Backups to the SD card (headscale-os/backup/) ----------------------------
+# Full backups (settings, database, keys; they contain SECRETS) every
+# BACKUP_INTERVAL hours (default 24, "0" = off), only when something changed.
+# The newest BACKUP_KEEP backups (default 3) are kept.
+# BACKUP_INTERVAL="24"
+# BACKUP_KEEP="3"
+
+# --- Upgrades ------------------------------------------------------------------
+# Seconds a new version gets to become healthy before the previous one is
+# restored (default 600).
+# UPGRADE_TRIAL_TIMEOUT="600"
+
+# --- Console -----------------------------------------------------------------
+# Keyboard layout (default: the build default). The kernel command line
+# option headscale-os.keymap= takes precedence.
+# KEYMAP="us"
+
+# --- Log on the SD card --------------------------------------------------------
+# Days the log is kept in /data/log (default 90, "0" = only in memory, lost at
+# a reboot). It contains visitors' IP addresses. Search it: headscale-os-log
+# LOG_KEEP_DAYS="90"
+
+# --- Remote syslog -----------------------------------------------------------
+# Not encrypted: use a collector on the local network or through the
+# WireGuard tunnel below.
+# LOG_ENABLE="0"
+# LOG_IP="192.0.2.20"
+# LOG_PORT="514"
+# LOG_PROTO="udp"            # udp or tcp
+
+# --- WireGuard tunnel --------------------------------------------------------
+# The private key is generated on first use: /data/wireguard/private.key on
+# the Pi, public key in /data/wireguard/public.key (also shown in status.txt).
+# Peers reach only the Pi's SSH (WG_SSH_ALLOW_FROM), not each other.
+# WG_ENABLE="0"
+# "client" (default): the Pi connects to one peer. "server": the Pi waits for
+# connections from one or more peers.
+# WG_MODE="client"
+# This box's tunnel address(es); for a server e.g. "10.99.0.1/24".
+# WG_ADDRESS="10.99.0.2/32"
+# WG_SSH_ALLOW_FROM="10.99.0.1/32"              # SSH over the tunnel (needs SSH_ENABLE="1")
+#
+# Only for WG_MODE="client":
+# WG_PEER_PUBLIC_KEY="xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
+# WG_PEER_ENDPOINT="logs.example.com:51820"     # host, host:port or [IPv6]:port
+# WG_PEER_ALLOWED_IPS="10.99.0.1/32"            # addresses reached through the tunnel
+# WG_KEEPALIVE="25"                             # seconds, 0 = off
+#
+# Only for WG_MODE="server": the UDP port (opened on the uplink; behind a
+# router, forward it to the Pi), and two lines per peer, numbered 1, 2, 3, ...
+# WG_LISTEN_PORT="51820"
+# WG_PEER1_PUBLIC_KEY="xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
+# WG_PEER1_ALLOWED_IPS="10.99.0.2/32"           # the peer's tunnel address(es)
+# WG_PEER2_PUBLIC_KEY="TrMvSoP4jYQlY6RIzBgbssQqY3vxI2Pi+y71lOWWXX0="
+# WG_PEER2_ALLOWED_IPS="10.99.0.3/32"

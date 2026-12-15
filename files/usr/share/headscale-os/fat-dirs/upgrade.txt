@@ -1,0 +1,5 @@
+Copy a headscale-os-pi-<target>.hsup release file into this folder and reboot
+the Pi. The upgrade is checked (signature, board type), written to the
+inactive system slot and started. If the new system does not become healthy
+within 10 minutes, the Pi switches back to the previous one automatically.
+The result is written to result.txt in this folder.
