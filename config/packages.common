@@ -1,0 +1,111 @@
+# Packages passed to the OpenWrt Image Builder (one per line, '#' comments).
+# A leading '-' removes a package from the target's default set.
+# All packages come from the official OpenWrt feeds.
+
+# --- storage: FAT32 config/boot partition + ext4 state partition ---------------
+blkid
+e2fsprogs
+dosfstools
+sfdisk
+partx-utils
+kmod-fs-vfat
+kmod-nls-cp437
+kmod-nls-iso8859-1
+kmod-nls-utf8
+kmod-usb-storage
+
+# --- uplink: wired only. USB Ethernet adapters (Zero 2 W: via the OTG port) ------
+# Onboard NICs (smsc95xx, lan78xx, genet, macb) are built into the kernels.
+kmod-usb-net-cdc-ether
+kmod-usb-net-cdc-ncm
+kmod-usb-net-asix
+kmod-usb-net-asix-ax88179
+kmod-usb-net-rtl8152
+kmod-usb-net-smsc95xx
+kmod-usb-net-lan78xx
+
+# --- low memory: compressed swap in RAM ------------------------------------------
+zram-swap
+
+# --- A/B upgrades and backups ------------------------------------------------------
+usign
+sqlite3-cli
+
+# --- admin tools ---------------------------------------------------------------
+# nano with all features (syntax highlighting, undo, search & replace, ...)
+nano-full
+
+# --- console keymap loader (/usr/sbin/headscale-os-keymap) -----------------------
+ucode
+ucode-mod-fs
+
+# --- SSH bans: banIP blocks sources of bot logins for a while (SSH_BAN_TIME) ----
+# Only its log monitor is used: no blocklist downloads.
+banip
+
+# --- optional WireGuard tunnel (WG_* in headscale-os.conf) -----------------------
+kmod-wireguard
+wireguard-tools
+
+# --- optional dynamic DNS (DDNS_* in headscale-os.conf), any provider ------------
+# ddns-scripts itself covers the providers with an update URL; the others have a
+# package each (they pull in curl, openssl-util and bind-client).
+# Left out: cnkuai, which needs an image library to read captchas.
+ddns-scripts
+ddns-scripts-aliyun
+ddns-scripts-beget
+ddns-scripts-blazingfast
+ddns-scripts-cloudflare
+ddns-scripts-digitalocean
+ddns-scripts-dnsimple
+ddns-scripts-dnspod
+ddns-scripts-dnspod-v3
+ddns-scripts-freedns
+ddns-scripts-gandi
+ddns-scripts-gandi-v2
+ddns-scripts-gcp
+ddns-scripts-godaddy
+ddns-scripts-hetzner-cloud
+ddns-scripts-huaweicloud
+ddns-scripts-luadns
+ddns-scripts-namesilo
+ddns-scripts-netcup-com
+ddns-scripts-noip
+ddns-scripts-ns1
+ddns-scripts-nsupdate
+ddns-scripts-one
+ddns-scripts-pdns
+ddns-scripts-porkbun
+ddns-scripts-route53
+ddns-scripts-scaleway
+ddns-scripts-servercow
+ddns-scripts-transip
+
+# --- service sandboxing --------------------------------------------------------
+procd-ujail
+ca-bundle
+
+# --- this is a server, not a router: drop router services ---------------------
+-dnsmasq
+-odhcpd-ipv6only
+-ppp
+-ppp-mod-pppoe
+-kmod-nft-offload
+-luci
+-uhttpd
+
+# --- WiFi / Bluetooth are not used (radio disabled in config.txt) --------------
+-wpad-basic-mbedtls
+-kmod-brcmfmac
+-cypress-firmware-43430-sdio
+-brcmfmac-nvram-43430-sdio
+-cypress-firmware-43455-sdio
+-brcmfmac-nvram-43455-sdio
+
+# --- not needed on a headless server ---------------------------------------------
+-kmod-sound-core
+-kmod-sound-arm-bcm2835
+-mkf2fs
+
+# --- immutable image: no runtime package manager --------------------------------
+-apk-mbedtls

@@ -1,0 +1,6 @@
+To restore a previous installation onto a freshly written card, copy one of
+its backup files (headscale-backup-*.tar.gz, from the backup folder) into this
+folder before the first boot. The backup includes the settings: nothing else
+needs to be filled in. A settings file you did fill in on this card is kept.
+It is only restored while headscale has no database yet. Afterwards the file
+is renamed to *.restored, and result.txt says what was restored.

@@ -1,0 +1,59 @@
+#!/bin/sh
+# Search the log kept in /data/log (LOG_KEEP_DAYS, default 90 days).
+#   headscale-os-log                         today
+#   headscale-os-log ssh                     all days, lines with "ssh" (a regular expression, any case)
+#   headscale-os-log --since 7d [PATTERN]    the last 7 days
+#   headscale-os-log --since 2026-01-31 [PATTERN]
+#   headscale-os-log --list                  the files and their size
+# For the newest messages as they arrive: logread -f
+. /lib/functions/headscale-os.sh
+
+usage() { sed -n '2,8s/^# \{0,1\}//p' "$0"; exit "$1"; }
+die() { echo "headscale-os-log: $1" >&2; exit 1; }
+bad_since() { die "--since takes days (7d) or a date (2026-01-31)"; }
+
+since="" list=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-h|--help) usage 0 ;;
+		--list) list=1; shift ;;
+		--since)
+			case "$2" in
+				????-??-??) since="$(echo "$2" | tr -d -)" ;;
+				*d) since="${2%d}"
+					case "$since" in ""|*[!0-9]*|?????*) bad_since ;; esac
+					since="$(date -d "@$(($(date +%s) - since * 86400))" +%Y%m%d)" ;;
+				*) bad_since ;;
+			esac
+			case "$since" in *[!0-9]*) bad_since ;; esac
+			shift 2 ;;
+		--) shift; break ;;
+		-*) usage 1 >&2 ;;
+		*) break ;;
+	esac
+done
+[ $# -le 1 ] || usage 1 >&2
+[ -d /data/log ] || die "no log in /data/log (LOG_KEEP_DAYS=0?)"
+[ "$list" = 1 ] && { ls -lh /data/log; du -sh /data/log; exit 0; }
+
+# have the lines that are still in RAM written first
+pid="$(cat "$HSOS_STATE/log.pid" 2>/dev/null)"
+if [ -n "$pid" ]; then
+	rm -f /var/run/headscale-os/log.flushed
+	kill -USR1 "$pid" 2>/dev/null
+	i=0
+	while [ ! -f "$HSOS_STATE/log.flushed" ] && [ "$i" -lt 5 ]; do sleep 1; i=$((i + 1)); done
+fi
+
+[ -z "$since$1" ] && since="$(date +%Y%m%d)"
+# a day's finished parts (DAY-001.log.gz, ...) come before its current file (DAY.log)
+for f in $(ls /data/log | sed -n \
+		-e 's/^\(....-..-..\)\(-[0-9]*\.log\.gz\)$/\1a\2/p' \
+		-e 's/^\(....-..-..\)\(\.log\)$/\1b\2/p' | sort); do
+	day="$(echo "$f" | cut -c1-10)"
+	[ "$(echo "$day" | tr -d -)" -ge "${since:-0}" ] || continue
+	case "$f" in
+		*.gz) zcat "/data/log/$day${f#"${day}"a}" ;;
+		*) cat "/data/log/$day.log" ;;
+	esac
+done | if [ -n "$1" ]; then grep -iE -e "$1"; else cat; fi

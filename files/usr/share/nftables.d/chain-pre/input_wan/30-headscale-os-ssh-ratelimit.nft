@@ -1,0 +1,11 @@
+# headscale-os: rate limit for new SSH connections on the uplink, per IPv4
+# source address and per IPv6 /64. It runs before the Allow-SSH rule, so it
+# applies whatever SSH_ALLOW_FROM says, and it does nothing while SSH is off.
+# A burst of 20 connections, then 10 per minute. Dropped attempts (and their
+# SYN retries) count too, so a source that keeps hammering stays blocked until
+# it slows down. Key-only login already defeats guessing; this keeps scanners
+# and brute-force bots from flooding the log and using CPU.
+# SSH over the WireGuard tunnel (zone wg) is not limited.
+
+tcp dport 22 ct state new update @ssh_ratelimit4 { ip saddr limit rate over 10/minute burst 20 packets } counter drop comment "headscale-os: SSH rate limit per IPv4 source"
+tcp dport 22 ct state new update @ssh_ratelimit6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute burst 20 packets } counter drop comment "headscale-os: SSH rate limit per IPv6 /64"

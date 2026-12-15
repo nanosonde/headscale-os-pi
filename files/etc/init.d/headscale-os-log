@@ -1,0 +1,44 @@
+#!/bin/sh /etc/rc.common
+# Keeps the system log on the data partition (/data/log) for LOG_KEEP_DAYS days
+# (/usr/libexec/headscale-os/logsaver; read it with headscale-os-log).
+
+START=15
+# after headscale and SSH, before logd stops (89) and OpenWrt unmounts everything (umount, 90)
+STOP=85
+USE_PROCD=1
+
+. /lib/functions/headscale-os.sh
+
+start_service() {
+	local days
+	days="$(hsos_conf_get LOG_KEEP_DAYS)"
+	case "${days:=90}" in
+		*[!0-9]*|?????*)
+			logger -t headscale-os-log -p daemon.err "invalid LOG_KEEP_DAYS '$days' (days, 0 = off) - using 90"
+			days=90
+			;;
+	esac
+	if [ "$days" -eq 0 ]; then
+		echo "in memory only" > "$HSOS_STATE/log"
+		return 0
+	fi
+	if [ ! -f "$HSOS_STATE/storage-ok" ]; then
+		echo "in memory only (no storage)" > "$HSOS_STATE/log"
+		return 0
+	fi
+	echo "kept for $days days in /data/log" > "$HSOS_STATE/log"
+	procd_open_instance logsaver
+	procd_set_param command /usr/libexec/headscale-os/logsaver
+	procd_set_param respawn 3600 10 0
+	procd_set_param term_timeout 15
+	procd_close_instance
+}
+
+service_stopped() {
+	# wait for the last lines to be written: /data is unmounted next
+	local i=0
+	while [ -f "$HSOS_STATE/log.pid" ] && [ "$i" -lt 10 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+}

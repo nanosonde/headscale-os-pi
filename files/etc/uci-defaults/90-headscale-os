@@ -1,0 +1,162 @@
+#!/bin/sh
+# Static hardening of the immutable image. Runs on every boot (the root is the
+# read-only squashfs under a fresh tmpfs overlay each time). Settings from the
+# SD card's settings folder are applied later by /etc/init.d/headscale-os-data.
+
+. /lib/functions.sh
+
+# --- service account (fixed ids: ownership on the data partition must be stable) ---
+group_exists headscale || group_add headscale 900
+user_exists headscale || user_add headscale 900 900 headscale /var/run/headscale /bin/false
+
+# --- root: no usable password. '*' (not '!') so dropbear still allows keys ---
+sed -i 's|^root:[^:]*:|root:*:|' /etc/shadow
+
+# --- system --------------------------------------------------------------------
+uci -q batch <<'EOF'
+set system.@system[0].hostname='headscale-os'
+set system.@system[0].ttylogin='1'
+set system.@system[0].log_size='1024'
+commit system
+EOF
+
+# --- ssh: key-only ---------------------------------------------------------------
+uci -q batch <<'EOF'
+set dropbear.main.PasswordAuth='0'
+set dropbear.main.RootPasswordAuth='0'
+set dropbear.main.GatewayPorts='0'
+set dropbear.main.RemotePortForward='0'
+set dropbear.main.mdns='0'
+# SSH is off until headscale-os.conf sets SSH_ENABLE="1"
+set dropbear.main.enable='0'
+commit dropbear
+EOF
+
+# --- network: single uplink, DHCP (v4 + v6) on eth0 ---------------------------
+# No prefix delegation: the box is not a router and has no LAN to hand it to.
+# (device: NET_DEVICE, default auto = the first wired device, e.g. a USB Ethernet
+#  adapter; static addresses via NET_* in headscale-os.conf, or replace the whole
+#  file with uci/network in the settings folder)
+while uci -q delete network.@device[0]; do :; done
+uci -q delete network.lan
+uci -q delete network.wan
+uci -q delete network.wan6
+uci -q batch <<'EOF'
+set network.wan=interface
+set network.wan.device='eth0'
+set network.wan.proto='dhcp'
+set network.wan6=interface
+set network.wan6.device='eth0'
+set network.wan6.proto='dhcpv6'
+set network.wan6.reqprefix='no'
+commit network
+EOF
+
+# --- WiFi is not used (radio disabled in config.txt, no drivers) ----------------
+rm -f /etc/config/wireless
+
+# --- firewall: default drop, only headscale + restricted ssh -----------------
+for t in zone forwarding rule redirect include; do
+	while uci -q delete "firewall.@${t}[0]"; do :; done
+done
+uci -q batch <<'EOF'
+set firewall.@defaults[0].input='DROP'
+set firewall.@defaults[0].output='ACCEPT'
+set firewall.@defaults[0].forward='DROP'
+set firewall.@defaults[0].syn_flood='1'
+set firewall.@defaults[0].drop_invalid='1'
+
+set firewall.wan=zone
+set firewall.wan.name='wan'
+add_list firewall.wan.network='wan'
+add_list firewall.wan.network='wan6'
+set firewall.wan.input='DROP'
+set firewall.wan.output='ACCEPT'
+set firewall.wan.forward='DROP'
+
+set firewall.dhcp_renew=rule
+set firewall.dhcp_renew.name='Allow-DHCP-Renew'
+set firewall.dhcp_renew.src='wan'
+set firewall.dhcp_renew.proto='udp'
+set firewall.dhcp_renew.dest_port='68'
+set firewall.dhcp_renew.family='ipv4'
+set firewall.dhcp_renew.target='ACCEPT'
+
+set firewall.dhcpv6=rule
+set firewall.dhcpv6.name='Allow-DHCPv6'
+set firewall.dhcpv6.src='wan'
+set firewall.dhcpv6.proto='udp'
+set firewall.dhcpv6.dest_port='546'
+set firewall.dhcpv6.family='ipv6'
+set firewall.dhcpv6.target='ACCEPT'
+
+set firewall.ping=rule
+set firewall.ping.name='Allow-Ping'
+set firewall.ping.src='wan'
+set firewall.ping.proto='icmp'
+set firewall.ping.icmp_type='echo-request'
+set firewall.ping.family='ipv4'
+set firewall.ping.limit='10/sec'
+set firewall.ping.target='ACCEPT'
+
+set firewall.mld=rule
+set firewall.mld.name='Allow-MLD'
+set firewall.mld.src='wan'
+set firewall.mld.proto='icmp'
+set firewall.mld.src_ip='fe80::/10'
+add_list firewall.mld.icmp_type='130/0'
+add_list firewall.mld.icmp_type='131/0'
+add_list firewall.mld.icmp_type='132/0'
+add_list firewall.mld.icmp_type='143/0'
+set firewall.mld.family='ipv6'
+set firewall.mld.target='ACCEPT'
+
+set firewall.icmpv6=rule
+set firewall.icmpv6.name='Allow-ICMPv6-Input'
+set firewall.icmpv6.src='wan'
+set firewall.icmpv6.proto='icmp'
+add_list firewall.icmpv6.icmp_type='echo-request'
+add_list firewall.icmpv6.icmp_type='echo-reply'
+add_list firewall.icmpv6.icmp_type='destination-unreachable'
+add_list firewall.icmpv6.icmp_type='packet-too-big'
+add_list firewall.icmpv6.icmp_type='time-exceeded'
+add_list firewall.icmpv6.icmp_type='bad-header'
+add_list firewall.icmpv6.icmp_type='unknown-header-type'
+add_list firewall.icmpv6.icmp_type='router-solicitation'
+add_list firewall.icmpv6.icmp_type='neighbour-solicitation'
+add_list firewall.icmpv6.icmp_type='router-advertisement'
+add_list firewall.icmpv6.icmp_type='neighbour-advertisement'
+set firewall.icmpv6.limit='1000/sec'
+set firewall.icmpv6.family='ipv6'
+set firewall.icmpv6.target='ACCEPT'
+
+set firewall.headscale_https=redirect
+set firewall.headscale_https.name='Headscale-HTTPS'
+set firewall.headscale_https.src='wan'
+set firewall.headscale_https.proto='tcp'
+set firewall.headscale_https.src_dport='443'
+set firewall.headscale_https.dest_port='8443'
+set firewall.headscale_https.target='DNAT'
+set firewall.headscale_https.family='any'
+
+set firewall.headscale_stun=rule
+set firewall.headscale_stun.name='Allow-Headscale-STUN'
+set firewall.headscale_stun.src='wan'
+set firewall.headscale_stun.proto='udp'
+set firewall.headscale_stun.dest_port='3478'
+set firewall.headscale_stun.target='ACCEPT'
+
+set firewall.ssh=rule
+set firewall.ssh.name='Allow-SSH'
+set firewall.ssh.src='wan'
+set firewall.ssh.proto='tcp'
+set firewall.ssh.dest_port='22'
+set firewall.ssh.target='ACCEPT'
+# closed until SSH_ENABLE="1" in headscale-os.conf (SSH_ALLOW_FROM narrows it,
+# default any); new connections are rate limited, see /usr/share/nftables.d/
+set firewall.ssh.enabled='0'
+
+commit firewall
+EOF
+
+exit 0

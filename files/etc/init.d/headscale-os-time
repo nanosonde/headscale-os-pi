@@ -1,0 +1,35 @@
+#!/bin/sh /etc/rc.common
+# Time gate for headscale. The Pi has no real-time clock: until NTP has set
+# the clock, it runs on the last saved time (/data/clock) or the image's build
+# date. TLS (Let's Encrypt), node key expiry and the logs need the real time,
+# so headscale starts only once NTP is in sync
+# (/etc/hotplug.d/ntp/50-headscale-os), or after TIME_WAIT seconds anyway.
+#
+# TIME_WAIT in headscale-os.conf: seconds to wait for NTP (default 600),
+# "0" = don't wait, "forever" = never start without NTP.
+
+START=98
+USE_PROCD=1
+
+. /lib/functions/headscale-os.sh
+
+start_service() {
+	local wait
+	[ -f "$HSOS_STATE/time-ok" ] && return 0
+	wait="$(hsos_conf_get TIME_WAIT)"
+	case "${wait:=600}" in
+		0)
+			echo "not waiting (TIME_WAIT=0)" > "$HSOS_STATE/time-ok"
+			/etc/init.d/headscale start
+			return 0
+			;;
+		forever) return 0 ;;
+		*[!0-9]*)
+			logger -t headscale-os-time -p daemon.err "invalid TIME_WAIT '$wait' (seconds, 0 or forever) - using 600"
+			wait=600
+			;;
+	esac
+	procd_open_instance timegate
+	procd_set_param command /usr/libexec/headscale-os/timegate "$wait"
+	procd_close_instance
+}

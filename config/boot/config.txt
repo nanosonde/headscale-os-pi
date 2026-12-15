@@ -1,0 +1,33 @@
+################################################################################
+# headscale-os-pi - Raspberry Pi firmware configuration
+#
+# Do not edit unless you know why. Your settings are in the folder
+# headscale-os/ on this drive. The active system (A or B) is selected in
+# slot.txt: "os_prefix=slot-a/" or "os_prefix=slot-b/".
+################################################################################
+
+# OpenWrt's defaults (serial console on GPIO 14/15)
+include distroconfig.txt
+
+[all]
+# Headless server: least memory for the GPU, no camera/display probing.
+gpu_mem=16
+disable_splash=1
+camera_auto_detect=0
+display_auto_detect=0
+# WiFi and Bluetooth are not used: the uplink is wired (USB Ethernet adapter on
+# the Zero 2 W). Bluetooth off also frees the PL011 UART for the serial console.
+dtoverlay=disable-wifi
+dtoverlay=disable-bt
+[pi5]
+dtoverlay=disable-wifi-pi5
+dtoverlay=disable-bt-pi5
+
+[all]
+# Active system slot (kernel, device trees, overlays, cmdline.txt)
+include slot.txt
+
+# Pi 4 / 5: a one-time trial boot of a freshly upgraded slot ("tryboot")
+[tryboot]
+include tryboot.txt
+[all]

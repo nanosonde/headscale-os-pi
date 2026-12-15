@@ -1,0 +1,24 @@
+#!/bin/sh
+# NET_DEVICE "auto": a USB Ethernet adapter that appears after boot, or is
+# replugged / replaced, becomes the uplink if the current one is gone.
+[ "$ACTION" = add ] || exit 0
+. /lib/functions/headscale-os.sh
+[ "$(cat "$HSOS_STATE/uplink-mode" 2>/dev/null)" = auto ] || exit 0
+[ -n "$INTERFACE" ] && hsos_is_wired "$INTERFACE" || exit 0
+
+cur="$(uci -q get network.wan.device)"
+if [ "$cur" = "$INTERFACE" ]; then
+	# the assumed device (eth0) appeared after boot: clear "not found yet" from the status
+	echo "$INTERFACE (auto)" > "$HSOS_STATE/uplink"
+	exit 0
+fi
+[ -n "$cur" ] && [ -e "/sys/class/net/$cur" ] && exit 0
+
+uci set network.wan.device="$INTERFACE"
+[ "$(uci -q get network.wan6)" = interface ] && uci set network.wan6.device="$INTERFACE"
+# NET_IPV6="off" keeps a device section for the uplink
+[ "$(uci -q get network.uplink_dev)" = device ] && uci set network.uplink_dev.name="$INTERFACE"
+uci commit network
+echo "$INTERFACE (auto)" > "$HSOS_STATE/uplink"
+hsos_msg headscale-os-net notice "uplink device: $INTERFACE (auto, ${cur:-none} is gone)"
+/etc/init.d/network reload

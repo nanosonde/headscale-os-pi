@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+# Copyright (C) 2006 OpenWrt.org
+# headscale-os-pi: OpenWrt's "done" without "mount_root done". The root is
+# the read-only squashfs under a tmpfs overlay (/sbin/headscale-os-init);
+# mount_root would otherwise turn the free space of the slot partition into a
+# persistent overlay.
+START=95
+boot() {
+	# process user commands
+	[ -f /etc/rc.local ] && {
+		sh /etc/rc.local
+	}
+	# set leds to normal state
+	. /etc/diag.sh
+	set_state done
+	# boot finished: work that should not compete with it (drop-in upgrade) may start
+	mkdir -p /var/run/headscale-os && touch /var/run/headscale-os/boot-done
+}

@@ -1,0 +1,115 @@
+#!/bin/sh
+# Back up everything that makes up this installation to the settings folder on
+# the SD card's FAT partition (headscale-os/backup/), where it can be copied off
+# from any PC.
+#
+#   headscale-os-backup            write a backup now (even if unchanged)
+#   headscale-os-backup --auto     only if something changed since the last one
+#   headscale-os-backup --to FILE  write the backup to FILE instead
+#
+# A backup is a .tar.gz with
+#   settings/         config.yaml, headscale-os.conf, authorized_keys,
+#                     policy.hujson and uci/ from the settings folder, unchanged
+#   headscale/        the database (consistent copy via sqlite3 .backup), noise
+#                     and DERP keys, ACME account and certificates, and any other
+#                     file in /data/headscale
+#   ssh/, wireguard/  host keys and tunnel keys
+#   duid              the DHCP client ID (keeps the address)
+#   backup-info.txt   the versions it was made with
+# Not included: the log, and the system itself (that is the image).
+# It contains SECRETS (private keys, passwords and tokens) and is not encrypted.
+# Restore: put it into headscale-os/restore/ on a freshly written card before its
+# first boot. BACKUP_KEEP in headscale-os.conf: number of backups kept (default 3).
+. /lib/functions/headscale-os.sh
+
+die() { echo "headscale-os-backup: $*" >&2; logger -t headscale-os-backup -p daemon.err "$*"; exit 1; }
+
+auto=0 to=""
+case "$1" in
+	--auto) auto=1 ;;
+	--to) to="${2:?--to needs a file}" ;;
+	"") ;;
+	*) sed -n '2,/^\. /{s/^# \{0,1\}//;/^\. /d;p}' "$0"; exit 1 ;;
+esac
+
+[ -f "$HSOS_STATE/storage-ok" ] || die "storage not available (see $HSOS_STATE/status)"
+db="$HSOS_DATA/headscale/db.sqlite"
+[ -f "$db" ] || { [ "$auto" = 1 ] && exit 0; die "no database yet ($db)"; }
+
+umask 077
+tmp="$HSOS_DATA/upgrade/backup.tmp"
+rm -rf "$tmp"
+mkdir -p "$tmp/headscale" "$tmp/settings/uci" || die "cannot write to $HSOS_DATA"
+trap 'rm -rf "$tmp"' EXIT
+
+# --- headscale: everything but the live database (copied via sqlite3) and the files
+# that are copied from the settings folder at every boot
+for f in "$HSOS_DATA"/headscale/* "$HSOS_DATA"/headscale/.[!.]*; do
+	case "${f##*/}" in db.sqlite|db.sqlite-*|config.yaml|config.yaml.*|policy.hujson) continue ;; esac
+	[ -e "$f" ] || continue
+	cp -a "$f" "$tmp/headscale/" || die "cannot copy $f"
+done
+err="$(sqlite3 "$db" ".timeout 10000" ".backup '$tmp/headscale/db.sqlite'" 2>&1)" || die "sqlite3 backup failed: $err"
+
+# --- the rest of the state
+for f in ssh wireguard duid; do
+	[ -e "$HSOS_DATA/$f" ] || continue
+	cp -a "$HSOS_DATA/$f" "$tmp/" || die "cannot copy $HSOS_DATA/$f"
+done
+
+# --- the settings folder, as it is on the card
+for f in $HSOS_SETTINGS; do
+	[ -f "$HSOS_USER/$f" ] || continue
+	cp "$HSOS_USER/$f" "$tmp/settings/$f" || die "cannot copy headscale-os/$f"
+done
+for f in "$HSOS_USER"/uci/*; do
+	hsos_is_uci_file "$f" || continue
+	cp "$f" "$tmp/settings/uci/" || die "cannot copy headscale-os/uci/${f##*/}"
+done
+
+# only plain files and folders: a restore refuses anything else
+find "$tmp" ! -type f ! -type d -exec rm -f {} \;
+
+# changed since the last backup? (contents and names of all files)
+sum="$(cd "$tmp" && find . -type f | sort | tr '\n' '\0' | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+if [ "$auto" = 1 ] && [ "$sum" = "$(cat "$HSOS_DATA/upgrade/backup-last.sha256" 2>/dev/null)" ]; then
+	exit 0
+fi
+
+(. /etc/headscale-os-release
+cat > "$tmp/backup-info.txt" <<EOT
+FORMAT=2
+DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+HEADSCALE_OS_VERSION=$HEADSCALE_OS_VERSION
+HEADSCALE_OS_TARGET=$HEADSCALE_OS_TARGET
+HEADSCALE_VERSION=$HEADSCALE_VERSION
+EOT
+)
+name="headscale-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+out="$HSOS_DATA/upgrade/backup.tar.gz"
+trap 'rm -rf "$tmp"; rm -f "$out"' EXIT
+tar -czf "$out" -C "$tmp" $(cd "$tmp" && ls) && tar -tzf "$out" >/dev/null || die "tar failed (data partition full?)"
+
+if [ -n "$to" ]; then
+	mv "$out" "$to" || die "cannot write $to"
+	echo "backup written to $to"
+	exit 0
+fi
+
+keep="$(hsos_conf_get BACKUP_KEEP)"
+case "${keep:=3}" in ""|*[!0-9]*|0) keep=3 ;; esac
+hsos_fat_begin || die "cannot write to $HSOS_BOOT"
+mkdir -p "$HSOS_USER/backup"
+rc=0
+cp "$out" "$HSOS_USER/backup/$name.tmp" && sync \
+	&& mv -f "$HSOS_USER/backup/$name.tmp" "$HSOS_USER/backup/$name" || rc=1
+rm -f "$HSOS_USER/backup/$name.tmp"
+# keep the newest $keep backups
+[ $rc -eq 0 ] && ls "$HSOS_USER"/backup/headscale-backup-*.tar.gz 2>/dev/null | sort -r | tail -n +$((keep + 1)) | while read -r old; do
+	rm -f "$old"
+done
+hsos_fat_end
+[ $rc -eq 0 ] || die "writing headscale-os/backup/$name failed (FAT partition full?)"
+echo "$sum" > "$HSOS_DATA/upgrade/backup-last.sha256"
+logger -t headscale-os-backup "backup written: headscale-os/backup/$name"
+echo "backup written to the SD card: headscale-os/backup/$name"

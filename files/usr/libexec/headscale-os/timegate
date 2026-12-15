@@ -1,0 +1,15 @@
+#!/bin/sh
+# timegate <seconds>: start headscale after <seconds> even without NTP sync.
+. /lib/functions/headscale-os.sh
+i=0
+while [ "$i" -lt "$1" ]; do
+	[ -f "$HSOS_STATE/time-ok" ] && exit 0
+	sleep 5
+	i=$((i + 5))
+done
+[ -f "$HSOS_STATE/time-ok" ] && exit 0
+echo "NOT synchronised: started after TIME_WAIT=$1s, clock $(date '+%Y-%m-%d %H:%M %Z')" > "$HSOS_STATE/time-ok"
+hsos_msg headscale-os-time warn "no NTP time sync after $1s - starting headscale with the unsynchronised clock ($(date))"
+/etc/init.d/headscale start
+# nothing left to do; keep procd from respawning this
+exec sleep 2147483647

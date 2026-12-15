@@ -1,0 +1,4 @@
+Expert mode: complete OpenWrt UCI configuration files placed in this folder
+(e.g. a file named "network" or "system", without extension) replace the
+image defaults at every boot. The settings in headscale-os.conf are applied
+afterwards and win. See the README, section "Settings".

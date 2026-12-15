@@ -1,0 +1,11 @@
+#!/bin/sh
+# One IPv6 address per uplink: if the provider assigns one (DHCPv6), don't also build
+# one from the announced prefix (SLAAC). Many cable providers route only the assigned
+# address, and connections from the other one would fail. Without an assigned address,
+# or with NET_IPV6_IFACEID (ip6ifaceid), SLAAC is used as before.
+# odhcp6c has no option for this, so its netifd script is changed (checked by check-image.sh).
+f=/lib/netifd/dhcpv6.script
+grep -q 'headscale-os:' "$f" || sed -i '/^[[:space:]]*# Merge addresses$/i\
+	# headscale-os: the assigned address only\
+	[ -n "$ADDRESSES" ] \&\& [ -z "$(uci -q get "network.$INTERFACE.ip6ifaceid")" ] \&\& RA_ADDRESSES=""' "$f"
+exit 0
