@@ -1,0 +1,288 @@
+#!/bin/sh /etc/rc.common
+# Find the boot disk, mount the FAT32 settings partition read-only on /boot and
+# the ext4 data partition on /data.
+#
+# Partitions of the boot disk (the disk of the running root filesystem):
+#   p1  FAT32 "HEADSCALE"  firmware, slots, user folder headscale-os/  -> /boot (ro)
+#   p2  squashfs           rootfs slot A
+#   p3  squashfs           rootfs slot B
+#   p4  ext4 "HSDATA"      headscale state                               -> /data
+# On first boot p4 does not exist yet: it is created in the free space behind
+# p3 (the rest of the card) and formatted. Only the boot disk is used, so a
+# USB stick with the same label can't take its place.
+#
+# Also restores the clock (the Pi has no RTC) and, on a fresh data partition,
+# a backup from /boot/headscale-os/restore/.
+#
+# Fail closed: without both partitions, $HSOS_STATE/storage-ok is not created,
+# and headscale refuses to start.
+
+START=11
+# before OpenWrt unmounts everything (umount, 90): afterwards the clock can't be saved
+STOP=88
+
+. /lib/functions/headscale-os.sh
+
+DATA_LABEL=HSDATA
+MIN_DATA_MB=128
+
+msg() { hsos_msg headscale-os-storage "$1" "$2"; }
+
+fail() {
+	msg crit "FAIL-CLOSED: $1 - headscale will not be started"
+	echo "FAIL: $1" > "$HSOS_STATE/status"
+	return 1
+}
+
+find_boot_disk() {
+	# The running root filesystem is the squashfs on /rom (or / without the
+	# stage-1 overlay). Its device gives the disk and the slot.
+	local mm part disk n id
+	mm="$(awk '$5 == "/rom" { print $3; exit }' /proc/self/mountinfo)"
+	[ -n "$mm" ] || mm="$(awk '$5 == "/" { print $3; exit }' /proc/self/mountinfo)"
+	[ -e "/sys/dev/block/$mm/partition" ] || return 1
+	part="$(basename "$(readlink -f "/sys/dev/block/$mm")")"
+	disk="$(basename "$(dirname "$(readlink -f "/sys/dev/block/$mm")")")"
+	n="$(cat "/sys/dev/block/$mm/partition")"
+	case "$n" in
+		2) echo a > "$HSOS_STATE/slot" ;;
+		3) echo b > "$HSOS_STATE/slot" ;;
+		*) return 1 ;;
+	esac
+	id="$(hsos_cmdline_opt root)"
+	case "$id" in
+		PARTUUID=*-0[23]) id="${id#PARTUUID=}"; id="${id%-*}" ;;
+		*) id="$(sfdisk --disk-id "/dev/$disk" 2>/dev/null)"; id="${id#0x}" ;;
+	esac
+	echo "$disk" > "$HSOS_STATE/disk"
+	echo "$id" > "$HSOS_STATE/diskid"
+	msg notice "boot disk $disk, system slot $(hsos_slot) ($part), disk id $id"
+}
+
+mount_fat() {
+	local dev="/dev/$(hsos_part "$(hsos_disk)" 1)" rc
+	[ -b "$dev" ] || { fail "boot partition $dev not found"; return 1; }
+	# repair a dirty FAT (power cut while it was written) before mounting it
+	fsck.fat -a -w "$dev" > "$HSOS_STATE/fsck.fat.log" 2>&1
+	rc=$?
+	[ $rc -eq 1 ] && msg warn "fsck.fat repaired $dev (see $HSOS_STATE/fsck.fat.log)"
+	[ $rc -gt 1 ] && msg err "fsck.fat failed on $dev (exit $rc), mounting it anyway"
+	mkdir -p "$HSOS_BOOT"
+	mount -t vfat -o ro,noatime,nodev,nosuid,noexec,flush,uid=0,gid=0,fmask=0177,dmask=0077,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro \
+		"$dev" "$HSOS_BOOT" || { fail "mounting $dev on $HSOS_BOOT failed"; return 1; }
+}
+
+seed_user_folder() {
+	# The image ships the user folder filled in; put back what was deleted.
+	local missing="" f d
+	[ -f "$HSOS_USER/headscale-os.conf" ] || missing="$missing conf"
+	[ -f "$HSOS_USER/config.yaml" ] || missing="$missing config"
+	for f in /usr/share/headscale-os/fat/*; do
+		[ -e "$HSOS_USER/${f##*/}" ] || missing="$missing ${f##*/}"
+	done
+	for d in upgrade restore backup uci; do
+		[ -d "$HSOS_USER/$d" ] || missing="$missing $d/"
+	done
+	[ -n "$missing" ] || return 0
+	hsos_fat_begin || { msg err "cannot write $HSOS_BOOT to restore the settings folder"; return 0; }
+	mkdir -p "$HSOS_USER"
+	[ -f "$HSOS_USER/headscale-os.conf" ] || cp /etc/headscale-os/headscale-os.conf.template "$HSOS_USER/headscale-os.conf"
+	[ -f "$HSOS_USER/config.yaml" ] || cp /etc/headscale/config.template.yaml "$HSOS_USER/config.yaml"
+	for f in /usr/share/headscale-os/fat/*; do
+		[ -e "$HSOS_USER/${f##*/}" ] || cp "$f" "$HSOS_USER/"
+	done
+	for d in upgrade restore backup uci; do
+		[ -d "$HSOS_USER/$d" ] || { mkdir -p "$HSOS_USER/$d"; cp "/usr/share/headscale-os/fat-dirs/$d.txt" "$HSOS_USER/$d/README.txt"; }
+	done
+	hsos_fat_end
+	msg notice "restored missing files in the settings folder from templates:$missing"
+}
+
+create_data_part() {
+	# First boot: partition 4 in the free space behind p3, up to the end of the disk.
+	local disk="$1" p3 start end free_mb i=0
+	p3="$(hsos_part "$disk" 3)"
+	[ -e "/sys/class/block/$p3/start" ] || { fail "partition $p3 not found: not a headscale-os-pi card?"; return 1; }
+	start=$(( $(cat "/sys/class/block/$p3/start") + $(cat "/sys/class/block/$p3/size") ))
+	start=$(( (start + 8191) / 8192 * 8192 ))      # 4 MiB aligned
+	end="$(cat "/sys/class/block/$disk/size")"
+	free_mb=$(( (end - start) / 2048 ))
+	[ "$free_mb" -ge "$MIN_DATA_MB" ] || {
+		fail "the SD card is too small: ${free_mb} MiB left for the data partition, at least $MIN_DATA_MB MiB needed (use a card of 2 GB or more)"
+		return 1
+	}
+	msg notice "first boot: creating the data partition $(hsos_part "$disk" 4) (${free_mb} MiB)"
+	echo "start=$start, type=83" | sfdisk -q --append --no-reread "/dev/$disk" >"$HSOS_STATE/sfdisk.log" 2>&1 \
+		|| { fail "creating partition 4 on /dev/$disk failed: $(tail -n 1 "$HSOS_STATE/sfdisk.log")"; return 1; }
+	partx -a --nr 4 "/dev/$disk" 2>/dev/null
+	while [ ! -b "/dev/$(hsos_part "$disk" 4)" ] && [ "$i" -lt 10 ]; do sleep 1; i=$((i + 1)); done
+	[ -b "/dev/$(hsos_part "$disk" 4)" ] || { fail "partition 4 was created, but the kernel does not show it (reboot to retry)"; return 1; }
+}
+
+mount_data() {
+	local disk dev type label rc
+	disk="$(hsos_disk)"
+	dev="/dev/$(hsos_part "$disk" 4)"
+	if [ ! -e "/sys/class/block/${dev#/dev/}" ]; then
+		create_data_part "$disk" || return 1
+	fi
+	type="$(blkid -o value -s TYPE "$dev" 2>/dev/null)"
+	label="$(blkid -o value -s LABEL "$dev" 2>/dev/null)"
+	if [ -z "$type" ]; then
+		msg notice "formatting $dev as ext4 ($DATA_LABEL)"
+		mkfs.ext4 -q -F -L "$DATA_LABEL" -m 1 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard "$dev" >"$HSOS_STATE/mkfs.log" 2>&1 \
+			|| { fail "formatting $dev failed: $(tail -n 1 "$HSOS_STATE/mkfs.log")"; return 1; }
+		type=ext4 label=$DATA_LABEL
+	fi
+	[ "$type" = ext4 ] && [ "$label" = "$DATA_LABEL" ] || {
+		fail "$dev holds a '$type' filesystem labelled '$label', not ext4 '$DATA_LABEL' - not touched"
+		return 1
+	}
+	e2fsck -p "$dev" >"$HSOS_STATE/e2fsck.log" 2>&1
+	rc=$?
+	[ $rc -ge 4 ] && { fail "e2fsck reported errors on $dev (exit $rc), run 'e2fsck $dev' manually"; return 1; }
+	[ $rc -ge 1 ] && msg warn "e2fsck repaired $dev (see $HSOS_STATE/e2fsck.log)"
+	mkdir -p "$HSOS_DATA"
+	mount -t ext4 -o nodev,nosuid,noexec,noatime "$dev" "$HSOS_DATA" \
+		|| { fail "mounting $dev on $HSOS_DATA failed"; return 1; }
+	echo "$dev" > "$HSOS_STATE/datadev"
+}
+
+restore_clock() {
+	# No RTC: continue from the last saved time (saved hourly, at shutdown and
+	# at NTP sync), so logs and certificates are roughly right before NTP.
+	local saved now
+	saved="$(cat "$HSOS_DATA/clock" 2>/dev/null)"
+	case "$saved" in ""|*[!0-9]*) return 0 ;; esac
+	now="$(date +%s)"
+	if [ "$saved" -gt "$now" ]; then
+		date -s "@$saved" >/dev/null 2>&1 && msg notice "clock set to the last saved time $(date)"
+	fi
+}
+
+norm_sum() { # checksum of a settings file, whatever its line endings
+	hsos_normalize "$1" "$HSOS_STATE/norm.tmp" && md5sum < "$HSOS_STATE/norm.tmp"
+	rm -f "$HSOS_STATE/norm.tmp"
+}
+
+restore_setting() {
+	# restore_setting <file below the settings folder> <template or "">
+	# What was already filled in on the new card wins over the backup.
+	local src="$RESTORE_TMP/settings/$1" dst="$HSOS_USER/$1" cur
+	[ -f "$src" ] || return 0
+	if [ -f "$dst" ]; then
+		cur="$(umask 077; norm_sum "$dst")"
+		[ "$cur" = "$(umask 077; norm_sum "$src")" ] && return 0
+		if [ -z "$2" ] || [ "$cur" != "$(norm_sum "$2")" ]; then
+			RESTORE_KEPT="$RESTORE_KEPT $1"
+			return 0
+		fi
+	fi
+	hsos_fat_put "$src" "headscale-os/$1" || return 1
+	RESTORE_DONE="$RESTORE_DONE $1"
+}
+
+restore_settings() {
+	local f
+	restore_setting config.yaml /etc/headscale/config.template.yaml &&
+	restore_setting headscale-os.conf /etc/headscale-os/headscale-os.conf.template &&
+	restore_setting authorized_keys /usr/share/headscale-os/fat/authorized_keys &&
+	restore_setting policy.hujson "" || return 1
+	for f in "$RESTORE_TMP"/settings/uci/*; do
+		hsos_is_uci_file "$f" || continue
+		restore_setting "uci/${f##*/}" "" || return 1
+	done
+}
+
+restore_result() {
+	# restore_result <level> <text>: log, console and restore/result.txt on the card
+	# (this early in the boot the log does not run yet)
+	msg "$1" "$2"
+	printf '%s\r\n' "$2" > "$HSOS_STATE/restore-result"
+	hsos_fat_put "$HSOS_STATE/restore-result" headscale-os/restore/result.txt
+}
+
+restore_backup() {
+	# A backup in restore/ is applied only to a data partition without a database.
+	# The database is put in place last: after a power cut, the restore starts again.
+	local f name bad d info
+	f="$(ls "$HSOS_USER"/restore/*.tar.gz 2>/dev/null | tail -n 1)"
+	[ -n "$f" ] || return 0
+	name="${f##*/}"
+	if [ -e "$HSOS_DATA/headscale/db.sqlite" ]; then
+		restore_result warn "restore/$name ignored: headscale already has a database"
+		return 0
+	fi
+	# only the folders and files of a backup, nothing absolute, no "..", no links
+	if ! tar -tzf "$f" >/dev/null 2>&1; then
+		bad=unreadable
+	else
+		bad="$(tar -tzf "$f" | grep -vE '^(\./)?((headscale|ssh|wireguard|settings)(/[^/]+)*/?|duid|backup-info\.txt)$')"
+		bad="$bad$(tar -tzf "$f" | grep -E '(^|/)\.\.(/|$)')"
+		bad="$bad$(tar -tvzf "$f" | grep -v '^[d-]')"
+		tar -tzf "$f" | grep -qE '^(\./)?headscale/db\.sqlite$' || bad="$bad no database"
+	fi
+	if [ -n "$bad" ]; then
+		restore_result err "restore/$name is damaged or not a headscale-os-pi backup - ignored"
+		return 0
+	fi
+
+	RESTORE_TMP="$HSOS_DATA/restore.tmp" RESTORE_DONE="" RESTORE_KEPT=""
+	rm -rf "$RESTORE_TMP"
+	(umask 077; mkdir -p "$RESTORE_TMP") && tar -xzf "$f" -C "$RESTORE_TMP" || {
+		rm -rf "$RESTORE_TMP"
+		restore_result err "restoring restore/$name failed: cannot unpack it (SD card full?)"
+		return 0
+	}
+
+	# settings folder (backups from before format 2 have no settings)
+	restore_settings || {
+		rm -rf "$RESTORE_TMP"
+		restore_result err "restoring restore/$name failed: cannot write the settings folder"
+		return 0
+	}
+
+	# keys and state, the database last
+	chown -R 900:900 "$RESTORE_TMP/headscale"
+	[ -f "$RESTORE_TMP/duid" ] && mv -f "$RESTORE_TMP/duid" "$HSOS_DATA/duid"
+	for d in ssh wireguard headscale; do
+		[ -d "$RESTORE_TMP/$d" ] || continue
+		[ "$d" = headscale ] || chmod -R go-rwx "$RESTORE_TMP/$d"
+		sync
+		rm -rf "${HSOS_DATA:?}/$d"
+		mv "$RESTORE_TMP/$d" "$HSOS_DATA/$d" || {
+			restore_result err "restoring restore/$name failed: cannot write $HSOS_DATA/$d"
+			return 0
+		}
+	done
+	sync
+	info="$(sed -n 's/^HEADSCALE_OS_VERSION=\([A-Za-z0-9._+-]*\)$/ made with version \1/p' "$RESTORE_TMP/backup-info.txt" 2>/dev/null)"
+	rm -rf "$RESTORE_TMP"
+	hsos_fat_mv "headscale-os/restore/$name" "headscale-os/restore/$name.restored"
+	info="restored the backup restore/$name$info; settings from the backup:${RESTORE_DONE:- none}"
+	[ -z "$RESTORE_KEPT" ] || info="$info; kept as they were on this card:$RESTORE_KEPT"
+	restore_result notice "$info"
+}
+
+start() {
+	mkdir -p "$HSOS_STATE"
+	rm -f "$HSOS_STATE/storage-ok"
+	echo "starting" > "$HSOS_STATE/status"
+
+	find_boot_disk || { fail "cannot find the boot disk (root filesystem not on partition 2 or 3)"; return 1; }
+	mount_fat || return 1
+	seed_user_folder
+	mount_data || return 1
+	restore_clock
+	restore_backup
+
+	touch "$HSOS_STATE/storage-ok"
+	echo "OK: $(cat "$HSOS_STATE/datadev") mounted on $HSOS_DATA" > "$HSOS_STATE/status"
+}
+
+stop() {
+	# the unmounting itself is left to OpenWrt (umount, 90)
+	grep -q " $HSOS_DATA " /proc/mounts || return 0
+	date +%s > "$HSOS_DATA/clock"
+	sync
+}

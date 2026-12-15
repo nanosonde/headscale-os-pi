@@ -1,0 +1,120 @@
+#!/bin/sh
+# Background housekeeping (procd service headscale-os-status):
+#   - headscale-os/status.txt on the FAT partition: what a headless Pi is
+#     doing, readable from any PC. Rewritten only when the content changes.
+#   - the clock, saved hourly to /data/clock (no RTC)
+#   - automatic backups to headscale-os/backup/ (BACKUP_INTERVAL hours,
+#     default 24, "0" = off), only when something changed
+. /lib/functions/headscale-os.sh
+
+LAST="$HSOS_STATE/status.txt.last"
+NOW="$HSOS_STATE/status.txt"
+
+addrs() {
+	ubus call "network.interface.$1" status 2>/dev/null |
+		jsonfilter -e '@["ipv4-address"][*].address' -e '@["ipv6-address"][*].address' 2>/dev/null |
+		tr '\n' ' '
+}
+
+throttled() {
+	# vcgencmd get_throttled: bit 0 under-voltage now, 2 throttled now,
+	# 16 under-voltage has occurred, 18 throttling has occurred
+	local v n out=""
+	v="$(vcgencmd get_throttled 2>/dev/null)"
+	v="${v#*=}"
+	case "$v" in 0x*) ;; *) echo "unknown"; return ;; esac
+	n=$((v))
+	[ $((n & 1)) -ne 0 ] && out="$out UNDER-VOLTAGE NOW (use a better power supply);"
+	[ $((n & 4)) -ne 0 ] && out="$out throttled now;"
+	[ $((n & 65536)) -ne 0 ] && [ $((n & 1)) -eq 0 ] && out="$out under-voltage occurred since boot;"
+	[ $((n & 262144)) -ne 0 ] && [ $((n & 4)) -eq 0 ] && out="$out throttling occurred since boot;"
+	echo "${out:- ok}" | sed 's/^ //; s/;$//'
+}
+
+ddns_family() {
+	# the updater's last word on ipv4/ipv6, from its log file
+	local log="/var/log/ddns/ipv$1.log" last
+	if [ -f "/var/run/ddns/ipv$1.waiting" ]; then
+		echo "waiting for a public address"
+		return
+	fi
+	last="$(grep -E 'uccessful - IP|ERROR|CRIT|WARN|Rerun IP check' "$log" 2>/dev/null | tail -n 1)"
+	case "$last" in
+		"") echo "not updated yet" ;;
+		*"Rerun IP check"*) echo "ok" ;;
+		*"uccessful - IP"*) echo "update sent" ;;
+		*"Updating IP at DDNS provider failed"*|*"NO valid IP found"*|*"Get registered/public IP"*) echo "update sent, not visible in the DNS yet" ;;
+		*) echo "FAILED: $(echo "$last" | sed 's/^ *[0-9]* *[A-Z]* *: //; s/ [0-9]*\/0 in / in /')" ;;
+	esac
+}
+
+ddns() {
+	local f out=""
+	[ -f "$HSOS_STATE/ddns" ] || { echo off; return; }
+	for f in 4 6; do
+		[ "$(uci -q get "ddns.ipv$f.enabled")" = 1 ] && out="$out; IPv$f $(ddns_family "$f")"
+	done
+	echo "$(cat "$HSOS_STATE/ddns")${out:+ -${out#;}}"
+}
+
+compose() {
+	local hs ip
+	[ -r /etc/headscale-os-release ] && . /etc/headscale-os-release
+	if hsos_headscale_running; then hs="running"; else hs="NOT running"; fi
+	ip="$(addrs wan)$(addrs wan6)"
+	cat <<EOT
+headscale-os-pi status (written by the Pi; rewritten when something changes)
+
+version     : ${HEADSCALE_OS_VERSION:-?} (OpenWrt ${OPENWRT_VERSION:-?}, headscale ${HEADSCALE_VERSION:-?})
+board       : $(cat /proc/device-tree/model 2>/dev/null | tr -d '\0')
+system slot : $(hsos_slot)
+storage     : $(cat "$HSOS_STATE/status" 2>/dev/null || echo unknown)
+network     : $(cat "$HSOS_STATE/uplink" 2>/dev/null || echo "?") - ${ip:-no address}
+headscale   : $hs - $(cat "$HSOS_STATE/headscale-status" 2>/dev/null || echo unknown)
+time        : $(cat "$HSOS_STATE/time-ok" 2>/dev/null || echo "waiting for NTP")
+ssh         : $(cat "$HSOS_STATE/ssh" 2>/dev/null || echo off)
+dynamic dns : $(ddns)
+wireguard   : $(cat "$HSOS_STATE/wireguard" 2>/dev/null || echo off)
+log         : $(cat "$HSOS_STATE/log" 2>/dev/null || echo "in memory only")
+power       : $(throttled)
+upgrade     : $(cat "$HSOS_STATE/upgrade" 2>/dev/null || echo "-")
+
+recent warnings and errors:
+$(hsos_problems 400 | tail -n 8 | sed 's/^[A-Z][a-z][a-z] \(.\{15\}\) [0-9]\{4\} /  \1 /' || true)
+EOT
+}
+
+# backups are timed by uptime: the wall clock jumps at the first NTP sync (no RTC)
+last_write=0 last_clock=0 next_backup=600
+while :; do
+	now="$(date +%s)"
+	compose > "$NOW"
+	changed=0
+	[ "$(md5sum < "$NOW")" = "$(md5sum < "$LAST" 2>/dev/null)" ] || changed=1
+	if { [ "$changed" = 1 ] && [ $((now - last_write)) -ge 60 ]; } || [ "$last_write" = 0 ]; then
+		{ cat "$NOW"; echo; echo "written: $(date '+%Y-%m-%d %H:%M:%S %Z')"; } | sed 's/$/\r/' > "$NOW.crlf"
+		if [ -f "$HSOS_STATE/storage-ok" ] && hsos_fat_put "$NOW.crlf" headscale-os/status.txt; then
+			cp "$NOW" "$LAST"
+			last_write="$now"
+		fi
+	fi
+	if [ -f "$HSOS_STATE/time-ok" ] && [ $((now - last_clock)) -ge 3600 ] && grep -q " $HSOS_DATA " /proc/mounts; then
+		echo "$now" > "$HSOS_DATA/clock"
+		last_clock="$now"
+	fi
+	interval="$(hsos_conf_get BACKUP_INTERVAL)"
+	case "${interval:=24}" in *[!0-9]*) interval=24 ;; esac
+	# first backup 10 minutes after boot, then every BACKUP_INTERVAL hours; a failed one is
+	# retried after an hour. Without a database (headscale's first start) there is nothing to
+	# back up yet, and it must not count as done.
+	up="$(cut -d. -f1 /proc/uptime)"
+	if [ "$interval" -gt 0 ] && [ "$up" -ge "$next_backup" ] && [ -f "$HSOS_DATA/headscale/db.sqlite" ] \
+		&& hsos_headscale_running && [ ! -f "$HSOS_DATA/upgrade/trial" ]; then
+		if headscale-os-backup --auto >/dev/null 2>&1; then
+			next_backup=$((up + interval * 3600))
+		else
+			next_backup=$((up + 3600))
+		fi
+	fi
+	sleep 30
+done

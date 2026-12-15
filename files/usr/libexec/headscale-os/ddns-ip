@@ -1,0 +1,36 @@
+#!/bin/sh
+# ddns-ip <4|6> <pid>: the uplink's public address, for ddns-scripts (ip_source "script").
+# Private addresses (RFC 1918, CGNAT, ULA, ...) are never printed, so a Pi behind a router
+# can't put one into the DNS. Waits for a public address as long as <pid> (the updater) runs.
+. /lib/functions/network.sh
+fam="$1" pid="$2"
+waiting=/var/run/ddns/ipv$fam.waiting
+
+public4() {
+	case "$1" in
+		""|0.*|10.*|127.*|169.254.*|192.168.*|192.0.0.*|192.0.2.*|198.1[89].*|198.51.100.*|203.0.113.*) return 1 ;;
+		172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 1 ;;
+		100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 1 ;;
+		22[4-9].*|2[345][0-9].*) return 1 ;;
+	esac
+}
+# global unicast is 2000::/3; 2001:db8::/32 is documentation
+public6() { case "$1" in 2001:db8:*|2001:0db8:*) return 1 ;; [23]???:*) return 0 ;; *) return 1 ;; esac; }
+
+while :; do
+	addrs=""
+	network_flush_cache
+	if [ "$fam" = 6 ]; then
+		network_get_ipaddrs6 addrs wan6
+	else
+		network_get_ipaddrs addrs wan
+	fi
+	for a in $addrs; do
+		a="${a%%/*}"
+		"public$fam" "$a" && { rm -f "$waiting"; echo "$a"; exit 0; }
+	done
+	[ -f "$waiting" ] || { mkdir -p "${waiting%/*}"; logger -t headscale-os-ddns -p daemon.notice "IPv$fam: waiting for a public address (now: ${addrs:-none})"; }
+	echo "${addrs:-none}" > "$waiting"
+	sleep 15
+	kill -0 "$pid" 2>/dev/null || exit 1
+done

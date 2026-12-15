@@ -1,0 +1,420 @@
+#!/bin/sh
+# A/B system upgrade from a signed bundle (headscale-os-pi-<target>.hsup).
+#
+#   headscale-os-upgrade FILE|https://URL  install into the inactive slot and reboot
+#   headscale-os-upgrade --check FILE      verify a bundle only (signature, board, checksums)
+#   headscale-os-upgrade --no-reboot FILE  install, but reboot later yourself
+#   headscale-os-upgrade --status          slots, versions and a pending trial
+#   headscale-os-upgrade --commit          accept a running trial now
+#   headscale-os-upgrade --rollback        boot the other slot again (restores the
+#                                          database snapshot taken before the upgrade)
+# Used by /etc/init.d/headscale-os-upgrade:
+#   --boot          install a bundle dropped into headscale-os/upgrade/ on the SD card
+#   --trial-boot    handle a pending trial at boot
+#   --watch-trial   commit the trial once healthy, roll back after the timeout
+#
+# Slots: A = partition 2 + /boot/slot-a/, B = partition 3 + /boot/slot-b/.
+# /boot/slot.txt selects the slot the firmware boots ("os_prefix=slot-X/").
+#
+# Install: verify -> stop headscale -> snapshot /data/headscale -> write the
+# rootfs into the inactive partition (read back and checked) -> write its boot
+# files -> start a TRIAL of the new slot and reboot. During the trial the new
+# system must become healthy within UPGRADE_TRIAL_TIMEOUT seconds (default
+# 600): headscale running and answering, if it ran before the upgrade. Then the
+# upgrade is committed. Otherwise the snapshot is restored and the old slot
+# boots again.
+#   Pi 4/5 (firmware "tryboot"): the new slot is booted once; any failure,
+#     even a kernel that doesn't come up, returns to the old slot.
+#   Zero 2 W / Pi 3: slot.txt is switched for the trial. A kernel that never
+#     reaches userspace can't switch back by itself: edit slot.txt on a PC.
+. /lib/functions/headscale-os.sh
+[ -r /etc/headscale-os-release ] && . /etc/headscale-os-release
+
+WORK=$HSOS_DATA/upgrade
+TRIAL=$WORK/trial
+SNAP=$WORK/snapshot
+KEYS=/etc/headscale-os/upgrade-keys
+RESULT=headscale-os/upgrade/result.txt
+
+log() { echo "$*"; logger -t headscale-os-upgrade "$*"; }
+HS_STOPPED=0
+die() {
+	echo "headscale-os-upgrade: $*" >&2
+	logger -t headscale-os-upgrade -p daemon.err "$*"
+	# an install that stopped headscale and failed: bring it back
+	[ "$HS_STOPPED" = 1 ] && [ ! -f "$TRIAL" ] && /etc/init.d/headscale start
+	exit 1
+}
+
+state() { echo "$*" > "$HSOS_STATE/upgrade"; }
+
+result() {
+	# result <text>: headscale-os/upgrade/result.txt on the SD card + log
+	local f="$HSOS_STATE/upgrade-result.txt"
+	printf '%s\r\n%s\r\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$*" > "$f"
+	hsos_fat_put "$f" "$RESULT" 2>/dev/null
+	state "$*"
+	logger -t headscale-os-upgrade "$*"
+}
+
+slot_dev() { echo "/dev/$(hsos_part "$(hsos_disk)" "$(hsos_slot_partnr "$1")")"; }
+
+set_slot_file() {
+	# set_slot_file <slot.txt|tryboot.txt> <a|b>   (FAT must be rw)
+	echo "os_prefix=slot-$2/" > "$HSOS_BOOT/$1.tmp" && sync && mv -f "$HSOS_BOOT/$1.tmp" "$HSOS_BOOT/$1"
+}
+
+configured_slot() {
+	sed -n 's|^os_prefix=slot-\([ab]\)/.*|\1|p' "$HSOS_BOOT/slot.txt" 2>/dev/null | tail -n 1
+}
+
+trial_get() { (. "$TRIAL" 2>/dev/null; eval "echo \"\$$1\""); }
+
+# --- verification ------------------------------------------------------------------
+manifest_get() { sed -n "s/^$1=//p" "$WORK/manifest" | head -n 1; }
+
+# cleanup_on_exit: remove what verify_bundle and install_bundle leave in $WORK
+# when the script ends, also after an error. Only where a bundle is read: a
+# --status during an install must not delete its files.
+cleanup_on_exit() {
+	trap 'rm -rf "$WORK/manifest" "$WORK/manifest.sig" "$WORK/firmware.tar" "$WORK/slot.tar" "$WORK/firmware" "$WORK/tar.err" "$WORK/download.hsup"' EXIT
+}
+
+verify_bundle() {
+	# verify_bundle <file>: signature, format, board, checksums of all members.
+	# Leaves manifest, firmware.tar and slot.tar in $WORK (see cleanup_on_exit).
+	local f="$1" k ok=0 m v sz sum
+	rm -f "$WORK/manifest" "$WORK/manifest.sig" "$WORK/firmware.tar" "$WORK/slot.tar"
+	tar -xOf "$f" manifest > "$WORK/manifest" 2>/dev/null && tar -xOf "$f" manifest.sig > "$WORK/manifest.sig" 2>/dev/null \
+		|| { echo "not a headscale-os-pi upgrade bundle"; return 1; }
+	for k in "$KEYS"/*; do
+		[ -f "$k" ] || continue
+		usign -V -q -m "$WORK/manifest" -x "$WORK/manifest.sig" -p "$k" 2>/dev/null && { ok=1; break; }
+	done
+	[ "$ok" = 1 ] || { echo "signature invalid or made with an untrusted key"; return 1; }
+	grep -qvE '^[A-Z0-9_]+=[A-Za-z0-9._+-]*$' "$WORK/manifest" && { echo "malformed manifest"; return 1; }
+	[ "$(manifest_get FORMAT)" = 1 ] || { echo "unsupported bundle format $(manifest_get FORMAT)"; return 1; }
+	v="$(manifest_get TARGET)"
+	[ "$v" = "$HEADSCALE_OS_TARGET" ] || { echo "bundle is for $v, this board needs $HEADSCALE_OS_TARGET"; return 1; }
+	for m in firmware.tar slot.tar rootfs.sqfs; do
+		v="$(echo "${m%%.*}" | tr a-z A-Z)"
+		sz="$(manifest_get "${v}_SIZE")"
+		sum="$(manifest_get "${v}_SHA256")"
+		[ -n "$sz" ] && [ -n "$sum" ] || { echo "manifest lacks $m"; return 1; }
+		if [ "$m" = rootfs.sqfs ]; then
+			[ "$(tar -xOf "$f" "$m" | sha256sum | cut -d' ' -f1)" = "$sum" ] || { echo "$m checksum mismatch (damaged download?)"; return 1; }
+		else
+			tar -xOf "$f" "$m" > "$WORK/$m" || { echo "$m missing"; return 1; }
+			[ "$(wc -c < "$WORK/$m")" = "$sz" ] && [ "$(sha256sum "$WORK/$m" | cut -d' ' -f1)" = "$sum" ] \
+				|| { echo "$m checksum mismatch (damaged download?)"; return 1; }
+		fi
+	done
+	return 0
+}
+
+# --- install -------------------------------------------------------------------------
+install_bundle() {
+	# install_bundle <file>: everything up to (not including) the reboot
+	local f="$1" cur new dev psize rsize rsum dst x fw hs_was=0 err
+	cur="$(hsos_slot)"
+	new="$(hsos_other_slot)"
+	[ -n "$cur" ] && [ -n "$(hsos_disk)" ] || die "boot disk unknown (see $HSOS_STATE/status)"
+	[ -f "$TRIAL" ] && die "an upgrade trial is still pending: headscale-os-upgrade --status"
+	[ "$(configured_slot)" = "$cur" ] || die "slot.txt selects slot $(configured_slot), but slot $cur is running - fix slot.txt first"
+
+	log "checking $f"
+	err="$(verify_bundle "$f")" || { result "REJECTED ${f##*/}: $err"; die "$err"; }
+	log "bundle OK: version $(manifest_get VERSION) for $HEADSCALE_OS_TARGET (running: $HEADSCALE_OS_VERSION, slot $cur)"
+
+	dev="$(slot_dev "$new")"
+	grep -q "^$dev " /proc/mounts && die "$dev is mounted"
+	psize=$(( $(cat "/sys/class/block/${dev#/dev/}/size") * 512 ))
+	rsize="$(manifest_get ROOTFS_SIZE)"
+	rsum="$(manifest_get ROOTFS_SHA256)"
+	[ "$rsize" -le "$psize" ] || die "rootfs ($rsize bytes) does not fit into $dev ($psize bytes)"
+
+	# stop headscale: consistent snapshot, and the new version may migrate the DB
+	hsos_headscale_running && hs_was=1
+	state "installing $(manifest_get VERSION) into slot $new"
+	/etc/init.d/headscale stop
+	HS_STOPPED=1
+	rm -rf "$SNAP"
+	if [ -d "$HSOS_DATA/headscale" ]; then
+		cp -a "$HSOS_DATA/headscale" "$SNAP.tmp" && mv "$SNAP.tmp" "$SNAP" || { rm -rf "$SNAP.tmp"; die "database snapshot failed (data partition full?)"; }
+	fi
+
+	log "writing the rootfs to $dev (slot $new)"
+	tar -xOf "$f" rootfs.sqfs | dd of="$dev" bs=1M conv=fsync 2>/dev/null || die "writing $dev failed"
+	sync
+	echo 3 > /proc/sys/vm/drop_caches
+	[ "$(head -c "$rsize" "$dev" | sha256sum | cut -d' ' -f1)" = "$rsum" ] || die "read-back of $dev does not match - SD card failing?"
+
+	log "writing the boot files of slot $new"
+	hsos_fat_begin || die "cannot write to $HSOS_BOOT"
+	dst="$HSOS_BOOT/slot-$new"
+	rm -rf "$dst.new"
+	mkdir -p "$dst.new" && tar -xf "$WORK/slot.tar" -C "$dst.new" 2>"$WORK/tar.err" \
+		|| { rm -rf "$dst.new"; hsos_fat_end; die "unpacking the boot files failed: $(cat "$WORK/tar.err") (FAT partition full?)"; }
+	sed "s|@ROOT@|PARTUUID=$(hsos_diskid)-0$(hsos_slot_partnr "$new")|" "$dst.new/cmdline.txt.in" > "$dst.new/cmdline.txt"
+	rm -f "$dst.new/cmdline.txt.in"
+	sync
+	rm -rf "$dst" && mv "$dst.new" "$dst"
+	# shared firmware files: replace only what changed (write + rename)
+	fw="$WORK/firmware"
+	rm -rf "$fw" && mkdir -p "$fw" && tar -xf "$WORK/firmware.tar" -C "$fw"
+	for x in "$fw"/*; do
+		[ -f "$x" ] || continue
+		x="${x##*/}"
+		[ "$(sha256sum < "$fw/$x")" = "$(sha256sum < "$HSOS_BOOT/$x" 2>/dev/null)" ] && continue
+		cp "$fw/$x" "$HSOS_BOOT/$x.new" && sync && mv -f "$HSOS_BOOT/$x.new" "$HSOS_BOOT/$x"
+		log "updated firmware file $x"
+	done
+	rm -rf "$fw"
+
+	cat > "$TRIAL" <<EOT
+FROM_SLOT=$cur
+TO_SLOT=$new
+FROM_VERSION=$HEADSCALE_OS_VERSION
+TO_VERSION=$(manifest_get VERSION)
+HS_WAS_RUNNING=$hs_was
+BOOTED=0
+MODE=slot
+EOT
+	if [ "$HEADSCALE_OS_TRYBOOT" = 1 ] && command -v vcmailbox >/dev/null; then
+		# one-shot boot of the new slot; slot.txt stays on the old one
+		set_slot_file tryboot.txt "$new"
+		sed -i 's/^MODE=.*/MODE=tryboot/' "$TRIAL"
+	else
+		set_slot_file slot.txt "$new"
+	fi
+	sync
+	hsos_fat_end
+	rm -f "$WORK/firmware.tar" "$WORK/slot.tar"
+	result "installed $(manifest_get VERSION) into slot $new - rebooting for a trial (was $HEADSCALE_OS_VERSION, slot $cur)"
+}
+
+do_reboot() {
+	if [ "$(trial_get MODE)" = tryboot ]; then
+		# RPI_FIRMWARE_SET_REBOOT_FLAGS: the next boot uses the [tryboot] section
+		if ! vcmailbox 0x00038064 4 4 1 >/dev/null 2>&1; then
+			log "firmware tryboot flag not available - switching slot.txt for the trial instead"
+			hsos_fat_begin && set_slot_file slot.txt "$(trial_get TO_SLOT)" && sed -i 's/^MODE=.*/MODE=slot/' "$TRIAL"
+			hsos_fat_end
+		fi
+	fi
+	log "rebooting"
+	sync
+	reboot
+	exit 0
+}
+
+fetch_url() {
+	local out="$WORK/download.hsup"
+	rm -f "$out"
+	log "downloading $1"
+	uclient-fetch -q -O "$out" "$1" || die "download failed: $1"
+	echo "$out"
+}
+
+# --- trial -----------------------------------------------------------------------------
+restore_snapshot() {
+	[ -d "$SNAP" ] || { log "no database snapshot to restore"; return 0; }
+	/etc/init.d/headscale stop 2>/dev/null
+	rm -rf "$HSOS_DATA/headscale.failed"
+	[ -d "$HSOS_DATA/headscale" ] && mv "$HSOS_DATA/headscale" "$HSOS_DATA/headscale.failed"
+	cp -a "$SNAP" "$HSOS_DATA/headscale" && rm -rf "$HSOS_DATA/headscale.failed"
+	log "restored the database snapshot from before the upgrade"
+}
+
+trial_boot() {
+	# at boot, before headscale starts
+	local to from text
+	[ -f "$TRIAL" ] || return 0
+	to="$(trial_get TO_SLOT)" from="$(trial_get FROM_SLOT)"
+	if [ "$(hsos_slot)" = "$to" ]; then
+		sed -i 's/^BOOTED=.*/BOOTED=1/' "$TRIAL"
+		sync
+		state "TRIAL of $(trial_get TO_VERSION) in slot $to (previous: $(trial_get FROM_VERSION), slot $from)"
+		return 0
+	fi
+	# back in the old slot: the trial failed (firmware fell back, or it was
+	# rolled back manually by editing slot.txt)
+	if [ "$(trial_get BOOTED)" = 1 ]; then
+		restore_snapshot
+	fi
+	hsos_fat_begin && { [ "$(configured_slot)" = "$(hsos_slot)" ] || set_slot_file slot.txt "$(hsos_slot)"; }
+	hsos_fat_end
+	text="upgrade to $(trial_get TO_VERSION) FAILED: the new system did not come up - still running $HEADSCALE_OS_VERSION (slot $(hsos_slot))"
+	rm -f "$TRIAL"
+	result "$text"
+}
+
+healthy() {
+	[ -f "$HSOS_STATE/data-ok" ] || return 1
+	[ "$(trial_get HS_WAS_RUNNING)" = 1 ] || return 0
+	hsos_headscale_running || return 1
+	headscale users list >/dev/null 2>&1
+}
+
+commit() {
+	local to text    # text: read from $TRIAL before it is removed
+	to="$(trial_get TO_SLOT)"
+	if [ "$(trial_get MODE)" = tryboot ]; then
+		hsos_fat_begin || return 1
+		set_slot_file slot.txt "$to"
+		hsos_fat_end
+	fi
+	text="upgrade to $(trial_get TO_VERSION) committed (slot $to). The previous system stays in slot $(trial_get FROM_SLOT) until the next upgrade."
+	rm -f "$TRIAL"
+	result "$text"
+}
+
+rollback_now() {
+	# during a trial: restore the snapshot and boot the old slot
+	local from text
+	from="$(trial_get FROM_SLOT)"
+	restore_snapshot
+	if [ "$(trial_get MODE)" != tryboot ]; then
+		hsos_fat_begin && set_slot_file slot.txt "$from"
+		hsos_fat_end
+	fi
+	text="upgrade to $(trial_get TO_VERSION) ROLLED BACK: $1 - back to $(trial_get FROM_VERSION) (slot $from)"
+	rm -f "$TRIAL"
+	result "$text"
+	log "rebooting into slot $from"
+	sync
+	reboot
+	exit 0
+}
+
+watch_trial() {
+	local timeout t=0 ok=0
+	[ -f "$TRIAL" ] && [ "$(hsos_slot)" = "$(trial_get TO_SLOT)" ] || exec sleep 2147483647
+	timeout="$(hsos_conf_get UPGRADE_TRIAL_TIMEOUT)"
+	case "${timeout:=600}" in *[!0-9]*) timeout=600 ;; esac
+	while [ "$t" -lt "$timeout" ]; do
+		[ -f "$TRIAL" ] || exec sleep 2147483647    # committed manually
+		if healthy; then
+			ok=$((ok + 1))
+			# healthy for a minute in a row
+			[ "$ok" -ge 6 ] && { commit; exec sleep 2147483647; }
+		else
+			ok=0
+		fi
+		sleep 10
+		t=$((t + 10))
+	done
+	rollback_now "not healthy within ${timeout}s ($(cat "$HSOS_STATE/headscale-status" 2>/dev/null))"
+}
+
+# --- manual rollback -------------------------------------------------------------------
+manual_rollback() {
+	local other dev
+	[ -f "$TRIAL" ] && [ "$(hsos_slot)" = "$(trial_get TO_SLOT)" ] && rollback_now "requested"
+	other="$(hsos_other_slot)"
+	dev="$(slot_dev "$other")"
+	[ "$(head -c 4 "$dev" 2>/dev/null)" = hsqs ] && [ -f "$HSOS_BOOT/slot-$other/cmdline.txt" ] \
+		|| die "slot $other holds no system"
+	echo "This boots slot $other ($(cat "$HSOS_BOOT/slot-$other/version" 2>/dev/null)) again."
+	[ -d "$SNAP" ] && echo "The database snapshot from before the last upgrade is restored: changes since then are LOST."
+	printf 'Type "rollback" to continue: '
+	read -r a && [ "$a" = rollback ] || die "cancelled"
+	restore_snapshot
+	hsos_fat_begin || die "cannot write to $HSOS_BOOT"
+	set_slot_file slot.txt "$other"
+	hsos_fat_end
+	result "rolled back manually to slot $other"
+	sync
+	reboot
+}
+
+# --- boot: bundle dropped onto the SD card --------------------------------------------
+# wait_boot_settled: until the boot has finished (init.d/done) and the 1-minute load
+# average is below 1, at most 5 + 3 minutes. Verifying and writing 40 MB on the SD card
+# competes with every service starting, which is slow on a Zero 2 W. headscale is held
+# back until the upgrade is done anyway.
+wait_boot_settled() {
+	local i=0
+	while [ ! -f "$HSOS_STATE/boot-done" ] && [ "$i" -lt 300 ]; do sleep 2; i=$((i + 2)); done
+	i=0
+	while [ "$i" -lt 180 ]; do
+		case "$(cut -d' ' -f1 /proc/loadavg)" in 0.*) return 0 ;; esac
+		sleep 5; i=$((i + 5))
+	done
+}
+
+boot_dropin() {
+	local f err v
+	f="$(hsos_upgrade_bundle)"
+	[ -n "$f" ] || return 0
+	[ -f "$TRIAL" ] && return 0
+	cleanup_on_exit
+	state "upgrade bundle ${f##*/} found - installing once the boot has finished"
+	wait_boot_settled
+	mkdir -p "$WORK"
+	if ! err="$(verify_bundle "$f")"; then
+		result "REJECTED ${f##*/}: $err"
+		hsos_fat_mv "headscale-os/upgrade/${f##*/}" "headscale-os/upgrade/${f##*/}.rejected"
+		return 0
+	fi
+	v="$(manifest_get VERSION)"
+	if [ "$v" = "$HEADSCALE_OS_VERSION" ]; then
+		result "${f##*/}: version $v is already running - nothing to do"
+		hsos_fat_mv "headscale-os/upgrade/${f##*/}" "headscale-os/upgrade/${f##*/}.done"
+		return 0
+	fi
+	# rename first, so a failing install can't loop on every boot
+	hsos_fat_mv "headscale-os/upgrade/${f##*/}" "headscale-os/upgrade/${f##*/}.done" || return 0
+	f="$HSOS_USER/upgrade/${f##*/}.done"
+	( install_bundle "$f" ) || { result "upgrade with ${f##*/} FAILED: $(logread -l 5 -e headscale-os-upgrade | tail -n 1 | sed 's/.*: //')"; return 0; }
+	do_reboot
+}
+
+status() {
+	local s v
+	echo "running   : slot $(hsos_slot), $HEADSCALE_OS_VERSION ($HEADSCALE_OS_TARGET)"
+	for s in a b; do
+		v="$(cat "$HSOS_BOOT/slot-$s/version" 2>/dev/null)"
+		echo "slot $s    : ${v:-empty}$( [ "$(configured_slot)" = "$s" ] && echo "  <- slot.txt")"
+	done
+	if [ -f "$TRIAL" ]; then
+		echo "trial     : $(trial_get FROM_VERSION) -> $(trial_get TO_VERSION) (mode $(trial_get MODE), booted $(trial_get BOOTED))"
+	fi
+	[ -d "$SNAP" ] && echo "snapshot  : database from before the last upgrade ($SNAP)"
+	cat "$HSOS_STATE/upgrade-result.txt" 2>/dev/null | tr -d '\r' | sed 's/^/last      : /' | tail -n 1
+}
+
+# --- main ------------------------------------------------------------------------------
+[ "$(id -u)" = 0 ] || die "run as root"
+mkdir -p "$WORK"
+reboot_after=1
+case "$1" in
+	--boot) [ -f "$HSOS_STATE/storage-ok" ] && boot_dropin; exit 0 ;;
+	--trial-boot) [ -f "$HSOS_STATE/storage-ok" ] && trial_boot; exit 0 ;;
+	--watch-trial) watch_trial ;;
+	--status) status; exit 0 ;;
+	--commit) [ -f "$TRIAL" ] && [ "$(hsos_slot)" = "$(trial_get TO_SLOT)" ] || die "no trial running"; commit; exit $? ;;
+	--rollback) manual_rollback ;;
+	--check)
+		[ -f "${2:-}" ] || die "usage: headscale-os-upgrade --check FILE"
+		cleanup_on_exit
+		err="$(verify_bundle "$2")" || die "$err"
+		echo "OK: $(manifest_get VERSION) for $(manifest_get TARGET)"
+		exit 0
+		;;
+	--no-reboot) reboot_after=0; shift ;;
+	""|-h|--help) sed -n '2,/^\. /{s/^# \{0,1\}//;/^\. /d;p}' "$0"; exit 1 ;;
+esac
+[ -f "$HSOS_STATE/storage-ok" ] || die "storage not available (see $HSOS_STATE/status)"
+cleanup_on_exit
+src="$1"
+case "$src" in
+	https://*|http://*) src="$(fetch_url "$src")" ;;
+esac
+[ -f "$src" ] || die "$src not found"
+install_bundle "$src"
+rm -f "$WORK/download.hsup"
+if [ "$reboot_after" = 1 ]; then
+	do_reboot
+fi
+echo "installed: reboot to start the trial of the new version"

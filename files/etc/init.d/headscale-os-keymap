@@ -1,0 +1,50 @@
+#!/bin/sh /etc/rc.common
+# Load the console keyboard layout (VGA/keyboard console only; a serial
+# console uses the layout of the terminal client).
+#
+# The first one that is set wins:
+#   1. kernel command line   headscale-os.keymap=NAME
+#   2. headscale-os.conf on the SD card   KEYMAP="NAME"   (once it is read)
+#   3. build default         /etc/headscale-os/keymap   (KEYMAP at build time)
+# NAME is a built-in keymap (headscale-os-keymap -l) or the path of a .bmap file.
+#
+# Runs before the settings are read, so the build default / command line
+# layout is active early (console menu). headscale-os-data runs it again when
+# headscale-os.conf sets KEYMAP.
+
+START=12
+
+STATE_DIR=/var/run/headscale-os
+
+keymap_setting() {
+	local opt km
+	for opt in $(cat /proc/cmdline); do
+		case "$opt" in
+			headscale-os.keymap=*) echo "${opt#*=}"; return 0 ;;
+		esac
+	done
+	if [ -f /var/run/headscale-os/headscale-os.conf ]; then
+		km="$(KEYMAP=; . /var/run/headscale-os/headscale-os.conf >/dev/null 2>&1; echo "$KEYMAP")"
+		[ -n "$km" ] && { echo "$km"; return 0; }
+	fi
+	[ -s /etc/headscale-os/keymap ] && cat /etc/headscale-os/keymap
+}
+
+start() {
+	local km out
+	km="$(keymap_setting)"
+	[ -n "$km" ] || return 0
+	[ "$km" = "$(cat "$STATE_DIR/keymap" 2>/dev/null)" ] && return 0
+	mkdir -p "$STATE_DIR"
+	if out="$(/usr/sbin/headscale-os-keymap "$km" 2>&1)"; then
+		logger -t headscale-os-keymap "$out"
+		case "$out" in
+			*"nothing to do"*) ;;
+			*) echo "$km" > "$STATE_DIR/keymap" ;;
+		esac
+	else
+		logger -t headscale-os-keymap -p daemon.err "$out"
+		echo "headscale-os: $out" > /dev/console
+		return 1
+	fi
+}

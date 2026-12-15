@@ -1,0 +1,47 @@
+#!/bin/sh
+# Stage 1 (kernel "init=/sbin/headscale-os-init"): immutable root.
+#
+# The kernel mounted the squashfs rootfs read-only, straight from its SD card
+# partition. Its pages are read on demand and can be dropped again, so the OS
+# and the headscale binary do not stay in RAM.
+#
+# This script puts a tmpfs overlay on top of it, so OpenWrt can write /etc,
+# /var, ... as usual, pivot_root()s into the overlay and starts OpenWrt's init.
+# Every boot starts from the pristine image: runtime changes live in RAM only.
+#
+#   /          overlay: lower = squashfs (read-only), upper = tmpfs
+#   /rom       the squashfs itself
+#   /overlay   the tmpfs (upper/ and work/)
+#
+# INITRAMFS=1 makes OpenWrt's preinit skip mount_root, which would otherwise
+# create a *persistent* overlay in the free space of the slot partition.
+# Persistent data lives on the ext4 data partition (/data) only.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export INITRAMFS=1
+
+say() { echo "headscale-os-init: $*" > /dev/console 2>/dev/null || echo "headscale-os-init: $*"; }
+
+stage1() {
+	mount -t proc proc /proc || return 1
+	mount -t tmpfs -o mode=0755,size=25% tmpfs /overlay || return 1
+	mkdir -p /overlay/upper /overlay/work || return 1
+	mount -t overlay overlay -o lowerdir=/,upperdir=/overlay/upper,workdir=/overlay/work /mnt || return 1
+	mkdir -p /mnt/rom /mnt/overlay || return 1
+	cd /mnt || return 1
+	pivot_root . rom || return 1
+	# the old root is /rom now: bring its submounts over (procd mounts its own
+	# /proc, /sys and /dev later)
+	mount --move /rom/proc /proc || return 1
+	mount --move /rom/overlay /overlay || return 1
+	grep -q ' /rom/dev ' /proc/mounts && mount --move /rom/dev /dev
+	umount /proc
+	return 0
+}
+
+if [ "$$" = 1 ]; then
+	if stage1; then
+		exec chroot . /sbin/init
+	fi
+	say "could not set up the immutable root (tmpfs overlay) - starting without it"
+fi
+exec /sbin/init
