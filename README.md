@@ -13,7 +13,7 @@
 > pre-release (alpha). Builds of this branch use the newest 0.30 pre-release. No releases are made from it until
 > headscale 0.30 is stable; then it is merged into `main`. For a device in use, take the releases from
 > [`main`](https://github.com/nanosonde/headscale-os-pi/tree/main) (headscale 0.29.x).
-> What changes with 0.30: [Upgrading from headscale 0.29 to 0.30](#upgrading-from-headscale-029-to-030).
+> What changes with 0.30, and how to prepare for it: **[migration notes](MIGRATION-0.30.md)**.
 
 > [!IMPORTANT]
 > **This project is for Raspberry Pis only** (Zero 2 W, 3, 4 and 5).
@@ -421,7 +421,8 @@ Each release has a `headscale-os-pi-<target>.hsup` bundle, signed with the proje
 ### Upgrading from headscale 0.29 to 0.30
 
 headscale 0.30 has [many breaking changes](https://github.com/juanfont/headscale/releases/tag/v0.30.0-alpha.1). The
-appliance handles the ones that concern it:
+appliance handles the ones that concern it. **Read the [migration notes](MIGRATION-0.30.md) before upgrading**: they
+list what to check first (ACL policy, clients, keys) and what to do if something goes wrong.
 
 - **config.yaml:** 0.30 refuses a removed or renamed key. The keys of 0.29 (`tls_letsencrypt_*`, `acme_*`,
   `tls_cert_path`, `grpc_*`, `disable_check_updates`, `derp.auto_update_enabled`, `derp.update_frequency`,

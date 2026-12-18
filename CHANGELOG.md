@@ -35,6 +35,7 @@ In use on a Raspberry Pi Zero 2 W; see the README's hardware test checklist for 
 - GitHub Actions: builds and tests all targets, and publishes releases signed with the release key: pre-releases named
   after their commit, and full releases for version numbers. Weekly build against the newest OpenWrt and headscale
   0.29.x. Dependabot for the pinned actions.
+- `MIGRATION-0.30.md`: migration notes for moving a device from headscale 0.29 to 0.30.
 - `scripts/config-test.sh` (CI, bcm2710): the config template, the conversion of 0.29 configs, and the first start on
   a new card and on a database of the newest headscale 0.29.x.
 
