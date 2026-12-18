@@ -1,11 +1,19 @@
 # headscale-os-pi
 
-[![Build](https://github.com/nanosonde/headscale-os-pi/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/nanosonde/headscale-os-pi/actions/workflows/build.yml)
+[![Build](https://github.com/nanosonde/headscale-os-pi/actions/workflows/build.yml/badge.svg?branch=headscale-0.30)](https://github.com/nanosonde/headscale-os-pi/actions/workflows/build.yml)
 [![Release](https://img.shields.io/github/v/release/nanosonde/headscale-os-pi?include_prereleases&label=release)](https://github.com/nanosonde/headscale-os-pi/releases)
 [![License: MIT](https://img.shields.io/github/license/nanosonde/headscale-os-pi)](LICENSE)
 [![headscale 0.30.x](https://img.shields.io/badge/headscale-0.30.x-4f46e5)](https://github.com/juanfont/headscale)
 [![OpenWrt stable](https://img.shields.io/badge/OpenWrt-stable-00b5e2?logo=openwrt&logoColor=white)](https://openwrt.org/)
 [![Raspberry Pi](https://img.shields.io/badge/Raspberry%20Pi-Zero%202%20W%20%7C%203%20%7C%204%20%7C%205-c51a4a?logo=raspberrypi&logoColor=white)](#supported-boards)
+
+> [!WARNING]
+> **Development branch `headscale-0.30`: not for production.** It adapts headscale-os-pi to the upcoming
+> [headscale 0.30.x](https://github.com/juanfont/headscale/releases/tag/v0.30.0-alpha.1) series, which is still in
+> pre-release (alpha). Builds of this branch use the newest 0.30 pre-release. No releases are made from it until
+> headscale 0.30 is stable; then it is merged into `main`. For a device in use, take the releases from
+> [`main`](https://github.com/nanosonde/headscale-os-pi/tree/main) (headscale 0.29.x).
+> What changes with 0.30: [Upgrading from headscale 0.29 to 0.30](#upgrading-from-headscale-029-to-030).
 
 > [!IMPORTANT]
 > **This project is for Raspberry Pis only** (Zero 2 W, 3, 4 and 5).
