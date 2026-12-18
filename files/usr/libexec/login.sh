@@ -134,68 +134,27 @@ show_log() {
 }
 
 hs_table() {
-	# hs_table "Col,Col,...": reprints a headscale CLI table with only the
-	# named columns, in that order, in headscale's colours. headscale must
-	# run with NO_COLOR=1: cut_line would cut its colour codes mid-sequence,
-	# and the terminal would then swallow the following text. Here each line
-	# is fitted to $COLS first and coloured afterwards, so no cut_line.
-	# Continuation rows (empty first cell, e.g. a node's IPv6 address) are
-	# merged into the row above. Text before the table (an error, a
-	# warning) passes through unchanged.
-	awk -v want="$1" -v cols="$COLS" '
-	function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
-	# fit: the part of s that still fits on the line, counted in "used"
-	function fit(s) {
-		if (used >= cols) return ""
-		if (used + length(s) > cols) s = substr(s, 1, cols - used)
-		used += length(s)
-		return s
-	}
-	function paint(code, s) { return s == "" ? "" : E "[" code "m" s E "[0m" }
+	# hs_table: reprints a headscale CLI table (columns picked with --columns)
+	# fitted to $COLS, the header and "yes" under ONLINE in colour. headscale
+	# must run with NO_COLOR=1: cut_line would cut its colour codes
+	# mid-sequence, and the terminal would then swallow the following text.
+	# Here each line is fitted first and coloured afterwards, so no cut_line.
+	# In a pipe, headscale prints one line per row. Text that is not a table
+	# (an error) passes through unchanged.
+	awk -v cols="$COLS" '
 	BEGIN { E = sprintf("%c", 27) }
-	!head && index($0, " | ") == 0 { print substr(" " $0, 1, cols); next }
-	NF == 0 { next }
-	{
-		n = split($0, c, "|")
-		for (i = 1; i <= n; i++) c[i] = trim(c[i])
-		if (!head) {
-			head = 1
-			for (i = 1; i <= n; i++) idx[c[i]] = i
-			nw = split(want, w, ",")
-			for (j = 1; j <= nw; j++) cell[0, j] = w[j]
-			next
-		}
-		if (c[1] != "" || rows == 0) rows++
-		for (j = 1; j <= nw; j++) {
-			if (!(w[j] in idx)) continue
-			v = c[idx[w[j]]]
-			if (v == "") continue
-			cell[rows, j] = (cell[rows, j] == "" ? v : cell[rows, j] " " v)
-		}
+	{ s = substr(" " $0, 1, cols) }
+	!head && $1 == "ID" {
+		head = 1
+		on = index(s, " ONLINE ")
+		print E "[96m" s E "[0m"
+		next
 	}
-	END {
-		if (!head) exit
-		for (j = 1; j <= nw; j++)
-			for (r = 0; r <= rows; r++)
-				if (length(cell[r, j]) > width[j]) width[j] = length(cell[r, j])
-		for (r = 0; r <= rows; r++) {
-			used = 0
-			line = fit(" ")
-			for (j = 1; j <= nw; j++) {
-				v = cell[r, j]
-				if (j < nw) v = sprintf("%-" width[j] "s", v)
-				else sub(/ +$/, "", v)
-				if (r == 0) code = "96"
-				else if (v ~ /^online/) code = "32"
-				else code = ""
-				v = fit(v)
-				line = line (code == "" ? v : paint(code, v))
-				if (j < nw) line = line paint("90", fit(" | "))
-			}
-			print line
-		}
-		if (rows == 0) print " (none)"
-	}'
+	head && NF && on && substr(s, on + 1, 4) == "yes " {
+		s = substr(s, 1, on) E "[32m" "yes" E "[0m" substr(s, on + 4)
+	}
+	NF { print s; rows += head }
+	END { if (head && rows == 0) print " (none)" }'
 }
 
 show_headscale() {
@@ -204,12 +163,12 @@ show_headscale() {
 		echo " headscale is not running: $(cat "$STATE/headscale-status" 2>/dev/null)"
 	else
 		echo " users:"
-		tmo env NO_COLOR=1 headscale users list 2>&1 |
-			hs_table "ID,Username,Name,Email" | head -n 15
+		tmo env NO_COLOR=1 headscale users list --columns id,name,display-name,email 2>&1 |
+			hs_table | head -n 15
 		echo
 		echo " nodes:"
-		tmo env NO_COLOR=1 headscale nodes list 2>&1 |
-			hs_table "ID,Name,User,Connected,Last seen,IP addresses" | head -n 20
+		tmo env NO_COLOR=1 headscale nodes list --columns id,name,owner,online,last-seen,ip 2>&1 |
+			hs_table | head -n 20
 	fi
 	wait_enter
 }

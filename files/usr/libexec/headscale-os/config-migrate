@@ -1,0 +1,169 @@
+#!/bin/sh
+# config-migrate <in> <out>: converts a headscale config.yaml written for
+# headscale 0.29 into the keys of headscale 0.30, which refuses to start on a
+# removed or renamed key. Writes the result to <out> (identical to <in> when
+# there is nothing to convert) and prints one line per change.
+#
+#   tls_cert_path, tls_key_path        -> tls.cert_path, tls.key_path
+#   tls_letsencrypt_*, acme_url/email  -> tls.acme.*
+#   disable_check_updates              -> check_updates (opposite value)
+#   derp.auto_update_enabled,
+#   derp.update_frequency              -> derp.refresh_interval (0 = off)
+#   derp.server.automatically_add_embedded_derp_region -> derp.server.add_region_to_map
+#   oidc.allowed_users                 -> oidc.allowed_emails
+#   oidc.email_verified_required       -> oidc.require_verified_email
+#   oidc.only_start_if_oidc_is_available -> oidc.require_provider_at_startup
+#   oidc.client_secret_path            -> oidc.client_secret: "file:<path>"
+#   removed: grpc_listen_addr, grpc_allow_insecure, derp.server.stun,
+#     tuning.notifier_send_timeout, database.gorm.prepare_stmt, metrics_enabled,
+#     changes_check_interval, node_update_check_interval, tls_client_auth_mode,
+#     oidc.namespace, oidc.user
+#
+# Comments and the order of the other keys stay. Anything else headscale 0.30
+# refuses is left for "headscale check config" to report.
+[ $# -eq 2 ] && [ -f "$1" ] || { echo "usage: config-migrate <in> <out>" >&2; exit 2; }
+
+awk -v OUT="$2" '
+function indent(s) { match(s, /^ */); return RLENGTH }
+# the key of a "key: value" line, or "" (list items, comments, text)
+function keyof(s,   t) {
+	t = s
+	sub(/^ */, "", t)
+	if (t !~ /^[A-Za-z0-9_]+:([ \t]|$)/) return ""
+	sub(/:.*/, "", t)
+	return t
+}
+function valof(s,   t) { t = s; sub(/^ *[A-Za-z0-9_]+:[ \t]*/, "", t); return t }
+# the dotted path of a key at indent n, from the keys above it
+function path(n, k,   i, p) {
+	while (depth > 0 && ind[depth] >= n) depth--
+	depth++; ind[depth] = n; key[depth] = k
+	p = key[1]
+	for (i = 2; i <= depth; i++) p = p "." key[i]
+	return p
+}
+# a value without its comment and quotes
+function unq(v) {
+	sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v)
+	if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+	return v
+}
+function istrue(v) { v = tolower(unq(v)); return v == "true" || v == "yes" || v == "on" }
+function emit(s) { print s > OUT }
+function note(s) { print s }
+function pad(n,   s) { s = ""; while (n-- > 0) s = s " "; return s }
+
+BEGIN {
+	# old top-level TLS key -> key below tls: ("acme." = below tls.acme:)
+	tlsmap["tls_cert_path"] = "cert_path"
+	tlsmap["tls_key_path"] = "key_path"
+	tlsmap["tls_letsencrypt_hostname"] = "acme.hostname"
+	tlsmap["acme_email"] = "acme.email"
+	tlsmap["acme_url"] = "acme.url"
+	tlsmap["tls_letsencrypt_cache_dir"] = "acme.cache_dir"
+	tlsmap["tls_letsencrypt_challenge_type"] = "acme.challenge_type"
+	tlsmap["tls_letsencrypt_listen"] = "acme.http_listen_addr"
+	ntls = split("cert_path key_path acme.url acme.email acme.hostname acme.cache_dir acme.challenge_type acme.http_listen_addr", tlsorder, " ")
+
+	rename["derp.server.automatically_add_embedded_derp_region"] = "add_region_to_map"
+	rename["oidc.allowed_users"] = "allowed_emails"
+	rename["oidc.email_verified_required"] = "require_verified_email"
+	rename["oidc.only_start_if_oidc_is_available"] = "require_provider_at_startup"
+
+	n = split("grpc_listen_addr grpc_allow_insecure metrics_enabled changes_check_interval node_update_check_interval tls_client_auth_mode derp.server.stun tuning.notifier_send_timeout database.gorm.prepare_stmt oidc.namespace oidc.user", r, " ")
+	for (i = 1; i <= n; i++) remove[r[i]] = 1
+	unit = 0
+}
+
+# --- pass 1: collect the TLS and DERP refresh values -------------------------------
+FNR == NR {
+	k = keyof($0)
+	if (k == "" || $0 ~ /^[ \t]*#/) next
+	n = indent($0)
+	if (n > 0 && unit == 0) unit = n
+	p = path(n, k)
+	if (n == 0 && p in tlsmap) { tlsval[tlsmap[p]] = valof($0); if (!tlsfirst) tlsfirst = FNR }
+	if (p == "tls") hastls = 1
+	if (p == "derp.auto_update_enabled") { au = valof($0); hasau = 1 }
+	if (p == "derp.update_frequency") { uf = valof($0); hasuf = 1 }
+	if ((hasau || hasuf) && !derpfirst) { derpfirst = FNR; derpind = n }
+	next
+}
+
+FNR == 1 {
+	depth = 0
+	if (unit == 0) unit = 2
+	if (tlsfirst && hastls) {
+		note("not converted: the file has both a tls: block and the old tls_*/acme_* keys - merge them by hand")
+		tlsfirst = 0
+	}
+}
+
+# --- pass 2: write the converted file ------------------------------------------------
+{
+	k = keyof($0)
+	n = indent($0)
+	blank = ($0 ~ /^[ \t]*(#.*)?$/)
+	# the children of a removed key
+	if (skipping) {
+		if (blank) { emit($0); next }
+		if (n > skipind) next
+		skipping = 0
+	}
+	# the template of headscale-os-pi 0.29 explained the two gRPC keys
+	if ($0 ~ /^# gRPC stays on localhost/ || $0 ~ /^# gRPC: delete these two lines/) next
+	if (k == "" || blank) { emit($0); next }
+	p = path(n, k)
+	v = valof($0)
+
+	if (p in remove) {
+		note("removed " p " (headscale 0.30 has no such option)")
+		skipping = 1; skipind = n
+		next
+	}
+	if (p in rename) {
+		sub(/[A-Za-z0-9_]+:/, rename[p] ":")
+		note("renamed " p " to " substr(p, 1, length(p) - length(k)) rename[p])
+		emit($0)
+		next
+	}
+	if (p == "oidc.client_secret_path") {
+		if (unq(v) != "") {
+			emit(pad(n) "client_secret: \"file:" unq(v) "\"")
+			note("replaced oidc.client_secret_path with oidc.client_secret: \"file:" unq(v) "\"")
+		} else note("removed the empty oidc.client_secret_path")
+		next
+	}
+	if (p == "disable_check_updates") {
+		emit(pad(n) "check_updates: " (istrue(v) ? "false" : "true"))
+		note("replaced disable_check_updates with check_updates: " (istrue(v) ? "false" : "true"))
+		next
+	}
+	if (p == "derp.auto_update_enabled" || p == "derp.update_frequency") {
+		if (FNR == derpfirst) {
+			ri = (hasau && !istrue(au)) ? "0" : (hasuf && unq(uf) != "" ? unq(uf) : "24h")
+			emit(pad(derpind) "refresh_interval: " ri)
+			note("replaced derp.auto_update_enabled/update_frequency with derp.refresh_interval: " ri)
+		}
+		next
+	}
+	if (tlsfirst && n == 0 && p in tlsmap) {
+		if (FNR == tlsfirst) {
+			out = ""; acme = ""
+			for (i = 1; i <= ntls; i++) {
+				t = tlsorder[i]
+				if (!(t in tlsval)) continue
+				# headscale 0.29 wrote these as "" when unused
+				if ((t == "cert_path" || t == "key_path") && unq(tlsval[t]) == "") continue
+				if (t ~ /^acme\./) acme = acme "\n" pad(2 * unit) substr(t, 6) ": " tlsval[t]
+				else out = out "\n" pad(unit) t ": " tlsval[t]
+			}
+			if (acme != "") out = out "\n" pad(unit) "acme:" acme
+			if (out != "") emit("tls:" out)
+			note("moved the tls_*/acme_* keys into a tls: block")
+		}
+		next
+	}
+	emit($0)
+}
+' "$1" "$1"

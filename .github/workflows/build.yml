@@ -2,10 +2,10 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, headscale-0.30]
     tags: ['release-*', 'v*']   # release-<commit hash>, or vX.Y.Z for a version number
   pull_request:
-  # weekly build against the newest OpenWrt and headscale 0.29.x: catches upstream breakage early
+  # weekly build against the newest OpenWrt and headscale 0.30.x: catches upstream breakage early
   schedule:
     - cron: '17 4 * * 1'
   workflow_dispatch:
@@ -20,7 +20,7 @@ on:
         type: string
         default: latest
       headscale_version:
-        description: headscale release ("latest" = newest 0.29.x; other series are refused)
+        description: headscale release ("latest" = newest 0.30.x, a pre-release while there is no stable one; other series are refused)
         type: string
         default: latest
       smoketest:
@@ -65,6 +65,9 @@ jobs:
           echo "openwrt=$OPENWRT_VERSION" >> "$GITHUB_OUTPUT"
           echo "headscale=$HEADSCALE_VERSION" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_REF_TYPE" = tag ]; then
+            # devices upgrade to every release: none with a headscale alpha, beta or rc
+            [[ "$HEADSCALE_VERSION" != *-* ]] \
+              || { echo "::error::headscale $HEADSCALE_VERSION is a pre-release: no release with it"; exit 1; }
             if [[ "$GITHUB_REF_NAME" = release-* ]]; then
               ver="${GITHUB_SHA::7}"
               [ "$GITHUB_REF_NAME" = "release-$ver" ] \
@@ -155,6 +158,11 @@ jobs:
       - name: Backup test
         if: matrix.target == 'bcm2710'
         run: scripts/docker-build.sh --run scripts/backup-test.sh "$TARGET"
+
+      # the config template, converting 0.29 configs, creating and migrating the database
+      - name: Config test
+        if: matrix.target == 'bcm2710'
+        run: scripts/docker-build.sh --run scripts/config-test.sh "$TARGET"
 
       - name: Smoketest (QEMU)
         if: matrix.target == 'bcm2710' && (inputs.smoketest || github.event_name != 'workflow_dispatch')

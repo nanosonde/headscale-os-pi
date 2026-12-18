@@ -7,9 +7,12 @@ the card back into the Raspberry Pi and power it on. The Pi reads this folder
 at every boot.
 
   config.yaml        headscale configuration. REQUIRED: replace every
-                     CHANGE-ME (server_url, tls_letsencrypt_hostname,
-                     acme_email, dns.base_domain). headscale does not start
-                     while a CHANGE-ME is left.
+                     CHANGE-ME (server_url, tls.acme.hostname,
+                     tls.acme.email, dns.base_domain). headscale does not
+                     start while a CHANGE-ME is left, or while the file has
+                     a key headscale does not know. Keys of headscale 0.29
+                     are converted (the old file is kept as
+                     config.yaml.bak-0.29).
   headscale-os.conf  appliance settings: network (static IP), SSH, dynamic
                      DNS, remote syslog, WireGuard tunnel, backups, time. All
                      commented out = defaults (DHCP on the wired uplink, SSH

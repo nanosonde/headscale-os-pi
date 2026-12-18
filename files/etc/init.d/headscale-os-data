@@ -962,6 +962,12 @@ apply_headscale_files() {
 	if ! from_fat config.yaml "$DATA/headscale/config.yaml" 0640; then
 		cp /etc/headscale/config.template.yaml "$DATA/headscale/config.yaml"
 		msg warn "headscale-os/config.yaml missing - using the template (headscale will not start until it is edited)"
+	elif headscale_os_config_convert "$DATA/headscale/config.yaml" "$DATA/headscale/config.yaml"; then
+		# keys of headscale 0.29, which 0.30 refuses: converted in the copy. The
+		# file on the SD card follows unless an upgrade trial is pending (a
+		# rollback to 0.29 needs it as it is), and only if it passes the check.
+		msg notice "headscale-os/config.yaml has keys of headscale 0.29 - converted for headscale 0.30 (see logread -e config.yaml)"
+		hsos_config_update_fat
 	fi
 	# A policy.hujson in the settings folder: imported into the database on the
 	# first start (headscale init script) or, in file mode, used as the policy.

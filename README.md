@@ -3,7 +3,7 @@
 [![Build](https://github.com/nanosonde/headscale-os-pi/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/nanosonde/headscale-os-pi/actions/workflows/build.yml)
 [![Release](https://img.shields.io/github/v/release/nanosonde/headscale-os-pi?include_prereleases&label=release)](https://github.com/nanosonde/headscale-os-pi/releases)
 [![License: MIT](https://img.shields.io/github/license/nanosonde/headscale-os-pi)](LICENSE)
-[![headscale 0.29.x](https://img.shields.io/badge/headscale-0.29.x-4f46e5)](https://github.com/juanfont/headscale)
+[![headscale 0.30.x](https://img.shields.io/badge/headscale-0.30.x-4f46e5)](https://github.com/juanfont/headscale)
 [![OpenWrt stable](https://img.shields.io/badge/OpenWrt-stable-00b5e2?logo=openwrt&logoColor=white)](https://openwrt.org/)
 [![Raspberry Pi](https://img.shields.io/badge/Raspberry%20Pi-Zero%202%20W%20%7C%203%20%7C%204%20%7C%205-c51a4a?logo=raspberrypi&logoColor=white)](#supported-boards)
 
@@ -56,8 +56,9 @@ CDC-ECM/NCM, ASIX AX88772/AX88179, Realtek RTL8152/RTL8153, SMSC LAN95xx, Microc
    - **balenaEtcher:** select the `.img.xz` file directly.
    - **Linux/macOS:** `xzcat headscale-os-pi-bcm2710.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress`
 3. Re-insert the card. A drive called **HEADSCALE** appears. Open the `headscale-os` folder:
-   - `config.yaml`: replace every `CHANGE-ME` (`server_url`, `tls_letsencrypt_hostname`, `acme_email`,
-     `dns.base_domain`). headscale does not start while a `CHANGE-ME` is left.
+   - `config.yaml`: replace every `CHANGE-ME` (`server_url`, `tls.acme.hostname`, `tls.acme.email`,
+     `dns.base_domain`). headscale does not start while a `CHANGE-ME` is left, or while the file has a key that
+     headscale does not know (it checks the file strictly).
    - `headscale-os.conf`: optional. Everything is commented out; the defaults are DHCP on the wired uplink and
      SSH off.
    - `authorized_keys`: optional. Your SSH public key, if you enable SSH.
@@ -83,22 +84,22 @@ On the Pi (console or SSH), create a user and a key that is valid for an hour an
 
 ```sh
 headscale users create alice
-headscale users list                                     # shows the ID
-headscale preauthkeys create --user 1 --expiration 1h
+headscale auth keys create alice --expiry 1h
 ```
 
-On the device:
+On the device (Tailscale 1.86 or newer):
 
 ```sh
 tailscale up --login-server=https://headscale.example.com --auth-key=<key>
 ```
 
-`headscale nodes list` shows it afterwards, and `headscale nodes rename --identifier 1 new-name` renames it.
+`headscale nodes list` shows it afterwards, and `headscale nodes set <node> --name new-name` renames it (a node is
+named by its ID, name or tailnet IP). `headscale --help` and `man headscale` list every command.
 `tailscale ping <other device>` tells whether two devices reach each other directly or through the relay (DERP).
 The default policy lets all devices reach each other: set rules before you add other people's devices.
 
-Management tools that use headscale's API need a key: `headscale apikeys create` (valid for 90 days unless you set
-`--expiration`). The API is reachable on 443/tcp like everything else, and the key gives full control.
+Management tools that use headscale's API need a key: `headscale api keys create` (valid for 90 days unless you set
+`--expiry`). The API is reachable on 443/tcp like everything else, and the key gives full control.
 
 ## SD card layout
 
@@ -168,7 +169,7 @@ firewall: only 443/tcp, 3478/udp, ping, the necessary ICMPv6 and DHCP replies ge
 - **Addresses** come from the provider by DHCP. An IPv6 address assigned by DHCPv6 is the only one used; without one,
   the Pi builds its own (SLAAC). It never requests an IPv6 prefix.
 - **DNS:** use [dynamic DNS](#dynamic-dns) if the addresses can change. Make sure that `server_url`,
-  `tls_letsencrypt_hostname` and `DDNS_HOSTNAME` are the same name.
+  `tls.acme.hostname` and `DDNS_HOSTNAME` are the same name.
 - **No address?** Many cable modems serve only the first devices they see: restart the modem.
 - **SSH** can be limited to fixed addresses with `SSH_ALLOW_FROM`. If your address changes, you are locked out until
   you edit the setting on the card.
@@ -303,7 +304,9 @@ which is the image.
 
 **Restore onto a fresh card:**
 
-1. Write the image to the card, of the same release or a newer one. An older headscale may refuse the database.
+1. Write the image to the card, of the same release or a newer one with the same or the next headscale minor version
+   (for example 0.29 → 0.30). An older headscale refuses the database, and headscale migrates it only one minor
+   version at a time.
 2. Copy the backup file into `headscale-os/restore/` on the card. Nothing else needs to be filled in.
 3. Boot the Pi. `headscale-os/restore/result.txt` says what was restored, and the file is renamed to `*.restored`.
 
@@ -332,6 +335,29 @@ Each release has a `headscale-os-pi-<target>.hsup` bundle, signed with the proje
 - `headscale-os-upgrade --status`, `--commit`, `--rollback` control it manually. The result is in
   `headscale-os/upgrade/result.txt`.
 - Settings and data are kept. headscale is unavailable for a minute or two.
+- headscale upgrades its database one minor version at a time, and never back: a bundle may keep the running headscale
+  series or move to the next one (0.29 → 0.30, not 0.29 → 0.31 or 0.30 → 0.29). Other bundles are refused.
+
+### Upgrading from headscale 0.29 to 0.30
+
+headscale 0.30 has [many breaking changes](https://github.com/juanfont/headscale/releases/tag/v0.30.0-alpha.1). The
+appliance handles the ones that concern it:
+
+- **config.yaml:** 0.30 refuses a removed or renamed key. The keys of 0.29 (`tls_letsencrypt_*`, `acme_*`,
+  `tls_cert_path`, `grpc_*`, `disable_check_updates`, `derp.auto_update_enabled`, `derp.update_frequency`,
+  `automatically_add_embedded_derp_region`, the renamed `oidc.*` keys and others) are converted at every boot in the
+  copy headscale reads. Once the upgrade is committed, `headscale-os/config.yaml` on the card is rewritten with the
+  new keys if the result passes `headscale check config`; the old file is kept as `config.yaml.bak-0.29`. Anything else
+  that headscale refuses is shown in `status.txt`; `headscale check all` lists every problem.
+- **Database:** the first start migrates it (a local run of headscale, not reachable from the network), which cannot
+  be undone. The snapshot taken before the upgrade is what a rollback restores.
+- **Let's Encrypt:** headscale now manages its certificate with CertMagic. The first start registers a new ACME
+  account and gets a new certificate in `tls.acme.cache_dir`.
+- **Clients** need Tailscale 1.86 or newer.
+- **Command line:** new commands and positional arguments, for example `headscale auth keys create <user>`,
+  `headscale nodes set <node> --name`, `headscale policy set <file>`, `headscale check all`. Scripts that use
+  `-o json` see new field names. API and auth keys made by 0.29 work until 0.32: use each one you still need once
+  before then, or make it again. The gRPC API is gone, and `/api/v1` goes in 0.33.
 
 **Manual recovery.** If a new kernel never starts (no automatic rollback is possible then on a Pi 3 / Zero 2 W),
 put the card into a PC and edit `slot.txt` on the HEADSCALE drive: change `os_prefix=slot-b/` back to
@@ -349,6 +375,7 @@ scripts/docker-build.sh --run scripts/check-image.sh bcm2710      # static check
 scripts/docker-build.sh --run scripts/ddns-test.sh bcm2710        # dynamic DNS against a simulated provider (a few minutes)
 scripts/docker-build.sh --run scripts/log-test.sh bcm2710         # the log on the data partition (minutes)
 scripts/docker-build.sh --run scripts/backup-test.sh bcm2710      # full backup and restore (minutes)
+scripts/docker-build.sh --run scripts/config-test.sh bcm2710      # config conversion, database creation and migration (minutes)
 scripts/docker-build.sh --run scripts/qemu-smoketest.sh bcm2710   # boot test in QEMU (about 23 minutes, 5 without the upgrade)
 ```
 
@@ -362,14 +389,17 @@ bundle must be signed by a key from `config/keys/upgrade/`; release builds in CI
 
 `ddns-test.sh` runs the image's own dynamic DNS code against a simulated provider (HTTPS and DNS): what is sent, refused
 logins and certificates, private addresses, invalid settings. `log-test.sh` and `backup-test.sh` do the same for the
-log and for backup and restore. CI runs them for bcm2710.
+log and for backup and restore. `config-test.sh` checks the config template with the image's headscale, converts
+configs written for headscale 0.29, and runs the first start on a new card and on a database made by the newest
+headscale 0.29.x (downloaded). CI runs them for bcm2710.
 
 The smoketest emulates a Raspberry Pi 3 in software: a boot takes about a minute, the scenarios up to the restore
 from a backup about 5 minutes. The upgrade and rollback scenarios add about 17 minutes, 10 of them waiting for the
 trial timeout. `SMOKETEST_UPGRADE=0` skips them.
 
 Environment variables: `OPENWRT_VERSION` and `HEADSCALE_VERSION` (`latest` by default; headscale is pinned to the
-0.29.x series), `KEYMAP`, `HEADSCALE_OS_VERSION`, `UPGRADE_SIGNING_KEY`.
+0.30.x series, and `latest` is its newest pre-release while it has no stable release), `HEADSCALE_SERIES`, `KEYMAP`,
+`HEADSCALE_OS_VERSION`, `UPGRADE_SIGNING_KEY`.
 
 **Upgrade signing.** Devices only install bundles signed by a key they trust: the keys in `config/keys/upgrade/`
 plus the key that signed their own build. Without `UPGRADE_SIGNING_KEY`, a local key is created in
@@ -400,7 +430,8 @@ The hash is also the version that the Pi shows (`status.txt`, `headscale-os-upgr
   (also `v0.y.z`) are full releases.
 - The release notes are the changelog entries plus the commits since the previous release
   (`scripts/release-notes.sh`). The `UPGRADE_SIGNING_KEY` repository secret is required.
-- A weekly build against the newest OpenWrt and headscale 0.29.x finds breakage upstream early. It publishes nothing.
+- A weekly build against the newest OpenWrt and headscale 0.30.x finds breakage upstream early. It publishes nothing.
+- CI refuses to publish a release built with a headscale pre-release (alpha, beta, rc).
 
 ## Design notes
 

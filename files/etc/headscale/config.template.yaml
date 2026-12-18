@@ -5,7 +5,10 @@
 # "headscale-os-edit config". It is copied to /data/headscale/config.yaml at
 # every boot. headscale will NOT start until every CHANGE-ME placeholder value
 # below has been replaced (comment lines are ignored by that check).
-# Reference: https://github.com/juanfont/headscale/blob/main/config-example.yaml
+# headscale 0.30 checks this file strictly: an unknown or removed key, or a
+# wrong value, stops it (see headscale-os/status.txt for the reason).
+# Reference: https://headscale.net/stable/ref/configuration-options/
+# (on the Pi, "headscale generate config" prints every option and its default).
 #
 # Networking on headscale-os-pi:
 #   - public  tcp/443  -> firewall DNAT -> headscale :8443 (TLS via Let's Encrypt)
@@ -17,10 +20,6 @@ server_url: https://CHANGE-ME.example.com
 
 listen_addr: 0.0.0.0:8443
 metrics_listen_addr: 127.0.0.1:9090
-# gRPC stays on localhost (the CLI uses the unix socket). headscale 0.30 removes
-# gRPC: delete these two lines when moving to 0.30.
-grpc_listen_addr: 127.0.0.1:50443
-grpc_allow_insecure: false
 trusted_proxies: []
 
 noise:
@@ -40,7 +39,7 @@ derp:
     verify_clients: true
     stun_listen_addr: "0.0.0.0:3478"
     private_key_path: /data/headscale/derp_server_private.key
-    automatically_add_embedded_derp_region: true
+    add_region_to_map: true
     # Optional: public addresses of this server, improves DERP stability.
     # ipv4: 198.51.100.1
     # ipv6: 2001:db8::1
@@ -48,11 +47,11 @@ derp:
   urls:
     - https://controlplane.tailscale.com/derpmap/default
   paths: []
-  auto_update_enabled: true
-  update_frequency: 3h
+  # how often the DERP map from urls is fetched again (0 = never)
+  refresh_interval: 3h
 
 # Immutable appliance: updates come from a new image, not from the binary.
-disable_check_updates: true
+check_updates: false
 
 node:
   expiry: 0
@@ -67,20 +66,23 @@ database:
     wal_autocheckpoint: 1000
 
 # --- TLS via Let's Encrypt (TLS-ALPN-01 on port 443) ---------------------------
-acme_url: https://acme-v02.api.letsencrypt.org/directory
-acme_email: "CHANGE-ME@example.com"
-tls_letsencrypt_hostname: "CHANGE-ME.example.com"
-tls_letsencrypt_cache_dir: /data/headscale/acme
-tls_letsencrypt_challenge_type: TLS-ALPN-01
-tls_cert_path: ""
-tls_key_path: ""
+tls:
+  acme:
+    url: https://acme-v02.api.letsencrypt.org/directory
+    email: "CHANGE-ME@example.com"
+    hostname: "CHANGE-ME.example.com"
+    cache_dir: /data/headscale/acme
+    challenge_type: TLS-ALPN-01
+  # Or your own certificate instead of tls.acme (then remove the acme block):
+  # cert_path: /data/headscale/tls.crt
+  # key_path: /data/headscale/tls.key
 
 log:
   level: info
   format: text
 
 # The ACL policy is stored in headscale's database, so it can be changed with
-# `headscale policy set -f FILE` and through the API (e.g. a desktop admin tool).
+# `headscale policy set FILE` and through the API (e.g. a desktop admin tool).
 # On the first start headscale-os-pi imports headscale-os/policy.hujson from the
 # SD card (if present, then renamed to policy.hujson.imported) or the built-in
 # default allow-all policy. "mode: file" instead reads policy.hujson (copied from

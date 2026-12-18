@@ -13,7 +13,7 @@
 #      (on the SD card too)
 #   3. import policy.hujson into the database (replacing any policy already in it)
 #      and rename it to policy.hujson.imported
-#   4. start headscale and store the policy again with its comments
+#   4. start headscale
 # If a step fails before the import, the original state is restored.
 
 . /lib/functions/headscale-os.sh
@@ -37,7 +37,7 @@ if [ "${1:-}" != "--yes" ]; then
 	echo "  - headscale is stopped for a few seconds"
 	echo "  - $CONFIG is backed up and changed"
 	echo "  - $POLICY is imported into the database and renamed to policy.hujson.imported"
-	echo "Afterwards, change the policy with 'headscale policy set -f FILE' or through the API."
+	echo "Afterwards, change the policy with 'headscale policy set FILE' or through the API."
 	printf "Continue? [y/N] "
 	read -r answer
 	case "$answer" in y | Y | yes) ;; *) die "aborted" ;; esac
@@ -55,9 +55,15 @@ done
 
 restart_old() { [ $was_running = 1 ] && service headscale start; }
 
-# shellcheck disable=SC2086
-headscale --config "$CONFIG" policy check -f "$POLICY" $HEADSCALE_OS_HS_OFFLINE ||
+headscale check policy "$POLICY" ||
 	{ restart_old; die "$POLICY is not a valid policy; nothing was changed"; }
+
+# the offline import needs a database with this headscale's schema
+headscale_os_policy_in_db >/dev/null
+if [ $? -eq 2 ]; then
+	echo "Preparing headscale's database..."
+	out="$(headscale_os_db_prepare)" || { restart_old; die "preparing the database failed, nothing was changed: $out"; }
+fi
 
 backup="$CONFIG.bak-$(date +%Y%m%d-%H%M%S)"
 cp -p "$CONFIG" "$backup" || { restart_old; die "cannot back up $CONFIG"; }
@@ -97,13 +103,7 @@ mv "$POLICY" "$POLICY.imported"
 [ -f "$HSOS_USER/policy.hujson" ] && hsos_fat_mv headscale-os/policy.hujson headscale-os/policy.hujson.imported
 
 service headscale start
-echo "Waiting for headscale..."
-if headscale_os_policy_restore_comments "$POLICY.imported"; then
-	echo "Done. The ACL policy is now stored in headscale's database."
-else
-	echo "headscale did not answer within 2 minutes. The policy is imported, but its comments may be missing." >&2
-	echo "Check 'logread -e headscale', then run: headscale policy set -f $POLICY.imported" >&2
-fi
+echo "Done. The ACL policy is now stored in headscale's database."
 echo "Config backup: headscale-os/${backup##*/} on the SD card"
 echo "Show the policy:   headscale policy get"
-echo "Change it:         headscale policy get > /tmp/p.hujson; nano /tmp/p.hujson; headscale policy set -f /tmp/p.hujson"
+echo "Change it:         headscale policy get > /tmp/p.hujson; nano /tmp/p.hujson; headscale policy set /tmp/p.hujson"

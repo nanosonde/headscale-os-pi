@@ -1,7 +1,7 @@
 // headscale ACL policy: headscale-os's default.
 // With policy.mode database (the default) it is imported into headscale's
 // database on the first start. Change it afterwards with
-//   headscale policy get > /tmp/p.hujson; nano /tmp/p.hujson; headscale policy set -f /tmp/p.hujson
+//   headscale policy get > /tmp/p.hujson; nano /tmp/p.hujson; headscale policy set /tmp/p.hujson
 // or through the headscale API. In file mode it is used when headscale-os/policy.hujson
 // on the SD card is missing.
 // Reference: https://headscale.net/stable/ref/acls/
