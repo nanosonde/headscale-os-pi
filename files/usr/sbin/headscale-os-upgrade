@@ -80,6 +80,26 @@ cleanup_on_exit() {
 	trap 'rm -rf "$WORK/manifest" "$WORK/manifest.sig" "$WORK/firmware.tar" "$WORK/slot.tar" "$WORK/firmware" "$WORK/tar.err" "$WORK/download.hsup"' EXIT
 }
 
+# hs_series_check <headscale version of the bundle>
+# headscale migrates its database one minor release at a time (0.30 only
+# from 0.29.x), and a migrated database can't go back. A bundle may keep the
+# running series or go to the next one.
+hs_series_check() {
+	local new="$1" cur="$HEADSCALE_VERSION" nmaj nmin cmaj cmin
+	nmaj="${new%%.*}"; nmin="${new#*.}"; nmin="${nmin%%.*}"
+	cmaj="${cur%%.*}"; cmin="${cur#*.}"; cmin="${cmin%%.*}"
+	case "$nmaj$nmin$cmaj$cmin" in
+		""|*[!0-9]*) echo "headscale version unknown (bundle: '$new', running: '$cur')"; return 1 ;;
+	esac
+	[ "$nmaj" = "$cmaj" ] && [ "$nmin" -ge "$cmin" ] && [ "$nmin" -le $((cmin + 1)) ] && return 0
+	if [ "$nmaj" -lt "$cmaj" ] || { [ "$nmaj" = "$cmaj" ] && [ "$nmin" -lt "$cmin" ]; }; then
+		echo "bundle has headscale $new, older than the running $cur: its database can't be used by an older headscale"
+	else
+		echo "bundle has headscale $new, but headscale upgrades one minor release at a time: install a release with headscale $cmaj.$((cmin + 1)).x first (running: $cur)"
+	fi
+	return 1
+}
+
 verify_bundle() {
 	# verify_bundle <file>: signature, format, board, checksums of all members.
 	# Leaves manifest, firmware.tar and slot.tar in $WORK (see cleanup_on_exit).
@@ -96,6 +116,7 @@ verify_bundle() {
 	[ "$(manifest_get FORMAT)" = 1 ] || { echo "unsupported bundle format $(manifest_get FORMAT)"; return 1; }
 	v="$(manifest_get TARGET)"
 	[ "$v" = "$HEADSCALE_OS_TARGET" ] || { echo "bundle is for $v, this board needs $HEADSCALE_OS_TARGET"; return 1; }
+	v="$(hs_series_check "$(manifest_get HEADSCALE_VERSION)")" || { echo "$v"; return 1; }
 	for m in firmware.tar slot.tar rootfs.sqfs; do
 		v="$(echo "${m%%.*}" | tr a-z A-Z)"
 		sz="$(manifest_get "${v}_SIZE")"
@@ -269,6 +290,9 @@ commit() {
 	text="upgrade to $(trial_get TO_VERSION) committed (slot $to). The previous system stays in slot $(trial_get FROM_SLOT) until the next upgrade."
 	rm -f "$TRIAL"
 	result "$text"
+	# config.yaml on the SD card still has keys of an older headscale, converted
+	# at every boot: no rollback needs them now
+	hsos_config_update_fat
 }
 
 rollback_now() {

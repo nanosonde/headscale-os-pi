@@ -42,10 +42,11 @@ rm -rf "$tmp"
 mkdir -p "$tmp/headscale" "$tmp/settings/uci" || die "cannot write to $HSOS_DATA"
 trap 'rm -rf "$tmp"' EXIT
 
-# --- headscale: everything but the live database (copied via sqlite3) and the files
+# --- headscale: everything but the live database (copied via sqlite3), its lock
+# file (headscale 0.30: held while it runs) and the files
 # that are copied from the settings folder at every boot
 for f in "$HSOS_DATA"/headscale/* "$HSOS_DATA"/headscale/.[!.]*; do
-	case "${f##*/}" in db.sqlite|db.sqlite-*|config.yaml|config.yaml.*|policy.hujson) continue ;; esac
+	case "${f##*/}" in db.sqlite|db.sqlite-*|db.sqlite.lock|config.yaml|config.yaml.*|policy.hujson) continue ;; esac
 	[ -e "$f" ] || continue
 	cp -a "$f" "$tmp/headscale/" || die "cannot copy $f"
 done

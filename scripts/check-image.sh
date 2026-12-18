@@ -131,6 +131,7 @@ for f in /usr/bin/headscale /sbin/headscale-os-init /sbin/pivot_root /usr/sbin/c
 	/etc/init.d/headscale /etc/init.d/headscale-os-storage /etc/init.d/headscale-os-data \
 	/etc/init.d/headscale-os-upgrade /etc/init.d/headscale-os-time /etc/init.d/headscale-os-status \
 	/etc/init.d/headscale-os-log /usr/libexec/headscale-os/logsaver /usr/sbin/headscale-os-log \
+	/usr/libexec/headscale-os/config-migrate \
 	/usr/sbin/headscale-os-upgrade /usr/sbin/headscale-os-backup /usr/sbin/headscale-os-edit \
 	/usr/sbin/mkfs.ext4 /usr/sbin/e2fsck /usr/sbin/fsck.fat /usr/sbin/sfdisk /usr/sbin/partx \
 	/usr/bin/usign /usr/bin/sqlite3 /usr/bin/vcgencmd /usr/bin/vcmailbox /etc/capabilities/headscale.json \

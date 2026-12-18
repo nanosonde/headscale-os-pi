@@ -3,7 +3,7 @@
 #
 # Starts only when the storage and the settings are ready (data-ok), the clock
 # is set (time-ok, see /etc/init.d/headscale-os-time: the Pi has no RTC), and
-# config.yaml has no CHANGE-ME placeholder left and passes "headscale configtest".
+# config.yaml has no CHANGE-ME placeholder left and passes "headscale check all".
 
 START=99
 STOP=10
@@ -26,6 +26,9 @@ refuse() {
 # managed with `headscale policy set` or the API. If the database has no policy
 # yet (new data disk), import policy.hujson from the data disk, or the built-in
 # default, BEFORE headscale starts, so it never runs without a policy.
+# headscale reads and writes the policy offline only in a database with its own
+# schema: a new data disk, or the database of an older headscale after an
+# upgrade, is first created or migrated by a local run of headscale.
 prepare_policy_db() {
 	local out rc src
 
@@ -34,6 +37,18 @@ prepare_policy_db() {
 
 	out="$(headscale_os_policy_in_db)"
 	rc=$?
+	if [ $rc -eq 2 ]; then
+		if [ -f "$HEADSCALE_OS_HS_DIR/db.sqlite" ]; then
+			logger -t headscale -p daemon.notice "migrating the database for headscale $(headscale_version)"
+			echo "migrating the database (can take minutes)" > "$STATE_DIR/headscale-status"
+		else
+			logger -t headscale -p daemon.notice "creating the database"
+			echo "creating the database" > "$STATE_DIR/headscale-status"
+		fi
+		out="$(headscale_os_db_prepare)" || { refuse "preparing the database failed: $out"; return 1; }
+		out="$(headscale_os_policy_in_db)"
+		rc=$?
+	fi
 	if [ $rc -eq 0 ]; then
 		[ -f "$HEADSCALE_OS_POLICY_FILE" ] && logger -t headscale -p daemon.warn \
 			"$HEADSCALE_OS_POLICY_FILE is ignored: the policy is stored in the database (use headscale policy get/set)"
@@ -52,9 +67,22 @@ prepare_policy_db() {
 			|| logger -t headscale -p daemon.warn "could not rename headscale-os/policy.hujson to policy.hujson.imported"
 	fi
 	logger -t headscale -p daemon.notice "imported the ACL policy from $src into the database"
-	echo "headscale-os: imported the ACL policy from $src into headscale's database" > /dev/console
-	headscale_os_policy_restore_comments "$src" </dev/null >/dev/null 2>&1 &
+	echo "headscale-os: imported the ACL policy from $src into headscale's database" > /dev/console 2>/dev/null
+	return 0
 }
+
+# check_problem: the first problem in the output of "headscale check all", on one line
+check_problem() {
+	awk '
+		/Fatal config error: / && m == "" { m = $0; sub(/.*Fatal config error: /, "", m); hint = 1; next }
+		hint { hint = 0; if (sub(/^[ \t]*hint: /, "")) m = m " - " $0 }
+		/^FAIL / && f == "" { f = $0; sub(/^FAIL +/, "", f); gsub(/  +/, " ", f); detail = 1; next }
+		detail { detail = 0; d = $0; sub(/^[ \t]+/, "", d); if (d != "") f = f ": " d }
+		/^Error: / && e == "" { e = substr($0, 8) }
+		END { print "headscale-os/config.yaml: " (m != "" ? m : f != "" ? f : e) }'
+}
+
+headscale_version() { "$PROG" --version 2>/dev/null | sed -n 's/^headscale version v\{0,1\}//p'; }
 
 go_memlimit() {
 	# HS_MEMLIMIT in headscale-os.conf: "auto" (default: 35 % of the RAM),
@@ -93,11 +121,16 @@ start_service() {
 		echo "waiting for time sync (NTP), see TIME_WAIT" > "$STATE_DIR/headscale-status"
 		return 1
 	fi
+	# offline: no server, no database, writes nothing. Checks the config (headscale
+	# 0.30 refuses unknown, removed and wrongly typed keys) and the files it names.
 	local out
-	out="$("$PROG" configtest --config "$CONFIG" 2>&1)"
+	out="$("$PROG" check all "$CONFIG" 2>&1)"
 	local rc=$?
-	chown -R headscale:headscale "$HEADSCALE_OS_HS_DIR"
-	[ $rc -eq 0 ] || { refuse "headscale configtest failed: $(echo "$out" | grep -v '^[[:space:]]*$' | tail -n 1)"; return 1; }
+	[ $rc -eq 0 ] || { refuse "$(echo "$out" | check_problem) (all problems: headscale check all)"; return 1; }
+
+	mkdir -p /var/run/headscale
+	chown headscale:headscale /var/run/headscale
+	chmod 0750 /var/run/headscale
 
 	local mode watch="$CONFIG"
 	mode="$(headscale_os_policy_mode "$CONFIG")"
@@ -115,9 +148,8 @@ start_service() {
 			;;
 	esac
 
-	mkdir -p /var/run/headscale
-	chown headscale:headscale /var/run/headscale
-	chmod 0750 /var/run/headscale
+	# files created by root (offline commands, an administrator) must be readable by headscale
+	chown -R headscale:headscale "$HEADSCALE_OS_HS_DIR"
 	local memlimit
 	memlimit="$(go_memlimit)"
 	echo "headscale started (ACL policy: $mode${memlimit:+, GOMEMLIMIT $memlimit})" > "$STATE_DIR/headscale-status"

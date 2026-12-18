@@ -27,7 +27,7 @@ trap 'rm -f "$tmp"' EXIT
 if [ -f "$HSOS_USER/$f" ]; then
 	hsos_normalize "$HSOS_USER/$f" "$tmp"
 elif [ "$f" = policy.hujson ] && [ "$(headscale_os_policy_mode)" = database ]; then
-	die "the ACL policy is stored in headscale's database: headscale policy get > /tmp/p.hujson; nano /tmp/p.hujson; headscale policy set -f /tmp/p.hujson"
+	die "the ACL policy is stored in headscale's database: headscale policy get > /tmp/p.hujson; nano /tmp/p.hujson; headscale policy set /tmp/p.hujson"
 else
 	: > "$tmp"
 fi
@@ -44,8 +44,14 @@ echo "saved headscale-os/$f on the SD card"
 
 case "$f" in
 	config.yaml)
-		hsos_normalize "$HSOS_USER/$f" "$HEADSCALE_OS_HS_CONFIG.tmp" && chmod 0640 "$HEADSCALE_OS_HS_CONFIG.tmp" \
-			&& chown headscale:headscale "$HEADSCALE_OS_HS_CONFIG.tmp" && mv -f "$HEADSCALE_OS_HS_CONFIG.tmp" "$HEADSCALE_OS_HS_CONFIG"
+		hsos_normalize "$HSOS_USER/$f" "$HEADSCALE_OS_HS_CONFIG.tmp" || die "cannot copy headscale-os/$f"
+		headscale_os_config_convert "$HEADSCALE_OS_HS_CONFIG.tmp" "$HEADSCALE_OS_HS_CONFIG.tmp"
+		case $? in
+			0) echo "converted keys of headscale 0.29 for headscale 0.30 (logread -e config.yaml); the SD card's file is converted at the next boot" ;;
+			2) die "cannot convert headscale-os/$f" ;;
+		esac
+		chmod 0640 "$HEADSCALE_OS_HS_CONFIG.tmp" && chown headscale:headscale "$HEADSCALE_OS_HS_CONFIG.tmp" \
+			&& mv -f "$HEADSCALE_OS_HS_CONFIG.tmp" "$HEADSCALE_OS_HS_CONFIG"
 		/etc/init.d/headscale restart
 		sleep 2
 		echo "headscale: $(cat "$HSOS_STATE/headscale-status" 2>/dev/null)"

@@ -1,0 +1,114 @@
+# headscale configuration for headscale-os-pi.
+#
+# This file is headscale-os/config.yaml on the SD card's "HEADSCALE" drive:
+# edit it with any text editor on a PC, or on the Pi with
+# "headscale-os-edit config". It is copied to /data/headscale/config.yaml at
+# every boot. headscale will NOT start until every CHANGE-ME placeholder value
+# below has been replaced (comment lines are ignored by that check).
+# Reference: https://github.com/juanfont/headscale/blob/main/config-example.yaml
+#
+# Networking on headscale-os-pi:
+#   - public  tcp/443  -> firewall DNAT -> headscale :8443 (TLS via Let's Encrypt)
+#   - public  udp/3478 -> embedded DERP STUN
+#   headscale runs unprivileged and never binds ports < 1024 itself.
+
+# Public URL clients use. Must be reachable on port 443.
+server_url: https://CHANGE-ME.example.com
+
+listen_addr: 0.0.0.0:8443
+metrics_listen_addr: 127.0.0.1:9090
+# gRPC stays on localhost (the CLI uses the unix socket). headscale 0.30 removes
+# gRPC: delete these two lines when moving to 0.30.
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: false
+trusted_proxies: []
+
+noise:
+  private_key_path: /data/headscale/noise_private.key
+
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: "headscale"
+    region_name: "Headscale Embedded DERP"
+    verify_clients: true
+    stun_listen_addr: "0.0.0.0:3478"
+    private_key_path: /data/headscale/derp_server_private.key
+    automatically_add_embedded_derp_region: true
+    # Optional: public addresses of this server, improves DERP stability.
+    # ipv4: 198.51.100.1
+    # ipv6: 2001:db8::1
+  # Set to [] to use ONLY the embedded DERP server.
+  urls:
+    - https://controlplane.tailscale.com/derpmap/default
+  paths: []
+  auto_update_enabled: true
+  update_frequency: 3h
+
+# Immutable appliance: updates come from a new image, not from the binary.
+disable_check_updates: true
+
+node:
+  expiry: 0
+  ephemeral:
+    inactivity_timeout: 30m
+
+database:
+  type: sqlite
+  sqlite:
+    path: /data/headscale/db.sqlite
+    write_ahead_log: true
+    wal_autocheckpoint: 1000
+
+# --- TLS via Let's Encrypt (TLS-ALPN-01 on port 443) ---------------------------
+acme_url: https://acme-v02.api.letsencrypt.org/directory
+acme_email: "CHANGE-ME@example.com"
+tls_letsencrypt_hostname: "CHANGE-ME.example.com"
+tls_letsencrypt_cache_dir: /data/headscale/acme
+tls_letsencrypt_challenge_type: TLS-ALPN-01
+tls_cert_path: ""
+tls_key_path: ""
+
+log:
+  level: info
+  format: text
+
+# The ACL policy is stored in headscale's database, so it can be changed with
+# `headscale policy set -f FILE` and through the API (e.g. a desktop admin tool).
+# On the first start headscale-os-pi imports headscale-os/policy.hujson from the
+# SD card (if present, then renamed to policy.hujson.imported) or the built-in
+# default allow-all policy. "mode: file" instead reads policy.hujson (copied from
+# the SD card at boot) on every start/reload.
+policy:
+  mode: database
+  path: /data/headscale/policy.hujson
+
+dns:
+  magic_dns: true
+  # Must NOT be the domain of server_url (or a parent of it).
+  base_domain: CHANGE-ME.tailnet.internal
+  override_local_dns: true
+  nameservers:
+    global:
+      - 1.1.1.1
+      - 1.0.0.1
+      - 2606:4700:4700::1111
+      - 2606:4700:4700::1001
+    split: {}
+  search_domains: []
+  extra_records: []
+
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"
+
+logtail:
+  enabled: false
+
+taildrop:
+  enabled: true

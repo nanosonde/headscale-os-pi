@@ -35,6 +35,8 @@ In use on a Raspberry Pi Zero 2 W; see the README's hardware test checklist for 
 - GitHub Actions: builds and tests all targets, and publishes releases signed with the release key: pre-releases named
   after their commit, and full releases for version numbers. Weekly build against the newest OpenWrt and headscale
   0.29.x. Dependabot for the pinned actions.
+- `scripts/config-test.sh` (CI, bcm2710): the config template, the conversion of 0.29 configs, and the first start on
+  a new card and on a database of the newest headscale 0.29.x.
 
 #### Settings on the FAT partition
 
@@ -98,7 +100,20 @@ In use on a Raspberry Pi Zero 2 W; see the README's hardware test checklist for 
 
 - Built on OpenWrt 25.12.7 (security fixes). Builds need 25.12.7 or newer: the workaround for the Image Builder of
   25.12.6, which read a bogus package from the feeds' tags, is gone, since 25.12.7 fixes it.
-- headscale 0.29.9 (built with Go 1.27.5: fixes vulnerabilities in `net/http`, `encoding/json` and `mime`).
+- headscale 0.30.x series (pre-releases while it has no stable release; CI refuses to publish a release with one).
+- `config.yaml` template with the keys of headscale 0.30 (`tls.acme.*`, `check_updates`, `derp.refresh_interval`,
+  `derp.server.add_region_to_map`; no gRPC). headscale's start checks it with `headscale check all`, and
+  `status.txt` names the first problem.
+- Configs with keys of headscale 0.29 are converted at every boot in the copy headscale reads, and on the SD card
+  once no rollback can need them (old file kept as `config.yaml.bak-0.29`).
+- The database of a new card is created, and one of an older headscale migrated, by a local run of headscale before
+  the ACL policy is read or imported offline: headscale 0.30's offline commands do neither. The policy is stored
+  with its comments directly.
+- Console: the headscale screen uses the new tables (`--columns`).
+- The upgrade refuses a bundle whose headscale is older than the running one, or more than one minor version newer.
+- Backups leave out headscale's database lock file.
+- Docs: commands of the new headscale CLI (`auth keys create`, `nodes set`, `api keys create`, `policy set <file>`),
+  Tailscale 1.86 as the minimum client, and what the upgrade from 0.29 changes.
 
 ### Fixed
 
