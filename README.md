@@ -9,8 +9,8 @@
 
 > [!WARNING]
 > **Development branch `headscale-0.30`: not for production.** It adapts headscale-os-pi to the upcoming
-> [headscale 0.30.x](https://github.com/juanfont/headscale/releases/tag/v0.30.0-alpha.1) series, which is still in
-> pre-release (alpha). Builds of this branch use the newest 0.30 pre-release. No releases are made from it until
+> [headscale 0.30.x](https://github.com/juanfont/headscale/releases/tag/v0.30.0-beta.1) series, which is still in
+> pre-release (beta). Builds of this branch use the newest 0.30 pre-release. No releases are made from it until
 > headscale 0.30 is stable; then it is merged into `main`. For a device in use, take the releases from
 > [`main`](https://github.com/nanosonde/headscale-os-pi/tree/main) (headscale 0.29.x).
 > What changes with 0.30, and how to prepare for it: **[migration notes](MIGRATION-0.30.md)**.
@@ -420,7 +420,7 @@ Each release has a `headscale-os-pi-<target>.hsup` bundle, signed with the proje
 
 ### Upgrading from headscale 0.29 to 0.30
 
-headscale 0.30 has [many breaking changes](https://github.com/juanfont/headscale/releases/tag/v0.30.0-alpha.1). The
+headscale 0.30 has [many breaking changes](https://github.com/juanfont/headscale/releases/tag/v0.30.0-beta.1). The
 appliance handles the ones that concern it. **Read the [migration notes](MIGRATION-0.30.md) before upgrading**: they
 list what to check first (ACL policy, clients, keys) and what to do if something goes wrong.
 

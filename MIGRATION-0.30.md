@@ -4,11 +4,11 @@ These notes are for anyone running headscale-os-pi with headscale 0.29.x who wan
 headscale 0.30.x.
 
 > [!WARNING]
-> headscale 0.30 is still a **pre-release** (alpha), and so are the images of the `headscale-0.30` branch. Don't
+> headscale 0.30 is still a **pre-release** (beta), and so are the images of the `headscale-0.30` branch. Don't
 > upgrade a server you depend on yet. These notes describe the branch as it is; they will be updated until 0.30 is
 > stable.
 
-headscale 0.30 has many breaking changes ([release notes](https://github.com/juanfont/headscale/releases/tag/v0.30.0-alpha.1)):
+headscale 0.30 has many breaking changes ([release notes](https://github.com/juanfont/headscale/releases/tag/v0.30.0-beta.1)):
 the configuration is checked strictly, the command line is new, gRPC is gone, and the database migration cannot be
 undone. The appliance handles the parts that concern it by itself. This document lists what it does, what you have to
 check before, and what to do if something goes wrong.
@@ -120,6 +120,8 @@ Not converted, fix by hand if you have them:
   `fd7a:115c:a1e0::/48`. Nodes with addresses outside these ranges also stop headscale.
 - `derp.server.ipv4` and `ipv6` must be addresses, not host names.
 - `derp.paths` and `dns.extra_records_path` files must end in `.yaml`, `.yml`, `.json` or `.hujson`.
+- An invalid entry in `dns.extra_records` (or in the `extra_records_path` file) stops headscale (since
+  0.30.0-beta.1).
 - Keys are lower case, and a key may not be set both dotted and nested.
 
 To preview the conversion on a PC (Linux or macOS), with a copy of the card's file:
